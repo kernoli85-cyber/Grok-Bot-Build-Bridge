@@ -306,6 +306,30 @@ def cmd_repo_plan(args: argparse.Namespace) -> int:
     return 0 if plan["status"] in {"planned", "partial"} else 2
 
 
+def cmd_setup(args: argparse.Namespace) -> int:
+    from .collab import CollabError, run_setup
+    try:
+        rep = run_setup(live=bool(args.live), save=bool(args.save), desired=args.desired,
+                        default_backend=args.default_backend, overwrite=bool(args.overwrite))
+    except CollabError as exc:
+        if args.format == "text":
+            sys.stdout.write(f"Error ({exc.code}): {exc.message}\n")
+        else:
+            json.dump({"error": {"code": exc.code, "message": exc.message}}, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+        return 2
+    if args.format == "text":
+        sys.stdout.write(
+            f"Setup ({rep['mode']}) on {rep['runtime_location']}. "
+            f"Grok config: {rep['grok_config']}. "
+            f"Aliases declared: {len(rep['model_aliases'])} (not verified). "
+            f"Saved: {rep['saved']}.\n{rep['invoke_transport']}\n")
+    else:
+        json.dump(rep, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     from .doctor import render_text, run_doctor
     rep = run_doctor(mode="live" if args.live else "fixture", state_db=args.state_db)
@@ -1423,8 +1447,16 @@ def build_parser() -> argparse.ArgumentParser:
     _ctx_add(sub)
     sub.add_parser(
         "invoke",
-        help="JSON stdin envelope: text ask or selected context inside POSIX/WSL (dry-run default)",
+        help="JSON stdin envelope: ask, propose, apply, or a task op inside POSIX/WSL",
     ).set_defaults(func=cmd_invoke)
+    p_setup = sub.add_parser("setup", help="Guided setup report. Writes only bridge preferences, and only with --save")
+    p_setup.add_argument("--live", action="store_true", help="Probe this machine. Default is packaged fixture data")
+    p_setup.add_argument("--save", action="store_true", help="Write bridge preferences.json")
+    p_setup.add_argument("--desired", choices=["native", "wsl", "both"])
+    p_setup.add_argument("--default-backend", choices=["native", "wsl"])
+    p_setup.add_argument("--overwrite", action="store_true")
+    p_setup.add_argument("--format", choices=["json", "text"], default="json")
+    p_setup.set_defaults(func=cmd_setup)
 
     p_ms = sub.add_parser("model-settings", help="Owner's bridge model preference and aliases (local file only; no Grok call)")
     p_ms.add_argument("--settings", default=None, help="Path (default: user config dir model_settings.json)")

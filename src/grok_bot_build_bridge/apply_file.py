@@ -428,3 +428,97 @@ def replacement_text(obj: Any, file: str) -> str:
     if list(found) != [file]:
         raise ApplyError("proposal_partial", "apply accepts exactly one file")
     return found[file]
+
+
+def _set_token(key: bytes, source: str, opened: list[_Opened], replacements: dict[str, str],
+               proposal_token: str, *, show_diff: bool) -> str:
+    body = {
+        "schema": "gbbb.apply_set/v1",
+        "op": "task-apply",
+        "source": source,
+        "files": [item.file for item in opened],
+        "idents": [[item.dev, item.ino, item.mode, item.uid] for item in opened],
+        "base_sha256": [hashlib.sha256(item.data).hexdigest() for item in opened],
+        "replacement_sha256": [hashlib.sha256(replacements[item.file].encode()).hexdigest() for item in opened],
+        "proposal_token": proposal_token,
+        "show_diff": bool(show_diff),
+    }
+    payload = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    return hmac.new(key, b"apply-set\x00" + payload, hashlib.sha256).hexdigest()[:32]
+
+
+def run_apply_set(*, source: str, replacements: dict[str, str], key: bytes, base_sha256: list[str],
+                  proposal_token: str, replacement_format: str, show_diff: bool = False,
+                  confirm_apply: str | None = None) -> tuple[dict[str, Any], int]:
+    """One confirmation for several files. Not one transaction.
+
+    Every file is checked before the first rename. After that, a failure stops
+    the loop and reports the files already replaced. There is no rollback.
+    """
+    from .proposal import FORMATS, proposal_binding_token
+    paths = list(replacements)
+    if not 1 <= len(paths) <= 4 or len(base_sha256) != len(paths):
+        raise ApplyError("selection_invalid", "a reviewed apply covers 1..4 files")
+    if replacement_format not in FORMATS:
+        raise ApplyError("field_invalid", "replacement format is not known")
+    expected = proposal_binding_token(
+        key, fmt=replacement_format, selection=paths, base_sha256=list(base_sha256),
+        proposed_sha256=[hashlib.sha256(replacements[path].encode()).hexdigest() for path in paths])
+    if not hmac.compare_digest(proposal_token, expected):
+        raise ApplyError("proposal_mismatch", "proposal token does not bind this set")
+    opened: list[_Opened] = []
+    for path, claimed in zip(paths, base_sha256):
+        item = _open_target(source, path)
+        if item.file != path or hashlib.sha256(item.data).hexdigest() != claimed:
+            raise ApplyError("proposal_base_changed", "a selected file changed since the proposal")
+        opened.append(item)
+    token = _set_token(key, source, opened, replacements, proposal_token, show_diff=show_diff)
+    diffs = []
+    if show_diff:
+        from .proposal import render_unified_diff
+        diffs = [{"path": item.file, "diff": render_unified_diff(item.file, item.text, replacements[item.file])}
+                 for item in opened]
+    body: dict[str, Any] = {
+        "schema": "gbbb.invoke/v1", "op": "task-apply", "model_call": False, "network": False,
+        "retry": False, "stored": False, "db": False, "outbox": False, "mcp": False,
+        "lineage": "proposal", "file_count": len(opened), "apply_token": token,
+        "limits": {
+            "atomic": "each file is one rename; the set is not atomic",
+            "rollback": "none",
+            "backup": False,
+            "race": "same-user swap between the last stat and rename is not closed",
+        },
+    }
+    if diffs:
+        body["files"] = diffs
+    if confirm_apply is None:
+        body.update(mode="preview", applied=False, partial=False, source_writes=False, files_written=[])
+        return body, 0
+    if not hmac.compare_digest(confirm_apply, token):
+        raise ApplyError("consent_mismatch", "token does not match this reviewed set")
+    written: list[str] = []
+    try:
+        for item in opened:
+            if item.text == replacements[item.file]:
+                continue
+            outcome = _replace(item, replacements[item.file], None)
+            written.append(item.file)
+            if not outcome["verified"]:
+                body.update(mode="apply", applied=False, partial=True, source_writes=True,
+                            files_written=written, status="apply_unverified", error="apply_unverified")
+                return body, 3
+    except ApplyError as exc:
+        if not written:
+            raise
+        body.update(mode="apply", applied=False, partial=True, source_writes=True,
+                    files_written=written, status="partial", error=exc.code)
+        return body, 3
+    except OSError:
+        if not written:
+            raise ApplyError("io_error", "unexpected OSError (details withheld: may contain paths)") from None
+        body.update(mode="apply", applied=False, partial=True, source_writes=True,
+                    files_written=written, status="partial", error="io_error")
+        return body, 3
+    body.update(mode="apply", applied=bool(written), partial=False, source_writes=bool(written),
+                files_written=written, status="applied" if written else "unchanged")
+    return body, 0

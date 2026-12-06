@@ -523,6 +523,7 @@ def build_wsl_grok_ask_plan(
     timeout_sec: float = 180.0,
     model: "ModelChoice | None" = None,
     native_structured: tuple[str, str] | None = None,
+    resume_session: str | None = None,
 ) -> ApprovedExecutionPlan:
     """Text-only single prompt via wsl.exe with the smoke's isolation flags/deny rules.
 
@@ -569,8 +570,14 @@ def build_wsl_grok_ask_plan(
             if any(ch in value for ch in ("|", ";", "&", ">", "<", "`")):
                 raise PlanError("native_structured_invalid", f"{label} text has shell metacharacters")
         native_argv = ("--verbatim", "--system-prompt-override", system, "--json-schema", schema)
-    _reject_forbidden(head + tail + native_argv)  # prompt and schema values are checked separately
-    argv = (*head, *native_argv, "--single", p, *tail)
+    resume_argv: tuple[str, ...] = ()
+    if resume_session is not None:
+        from .grok_result import _SESSION_RE
+        if not isinstance(resume_session, str) or not _SESSION_RE.fullmatch(resume_session):
+            raise PlanError("resume_invalid", "resume session id is not an allowed token")
+        resume_argv = ("--resume", resume_session)
+    _reject_forbidden(head + tail + native_argv + resume_argv)  # prompt and schema values are checked separately
+    argv = (*head, *native_argv, *resume_argv, "--single", p, *tail)
     return ApprovedExecutionPlan(
         task_id=smoke.task_id, backend="wsl", cwd=c, executable=smoke.executable, argv=argv,
         timeout_sec=t + ASK_GUEST_KILL_GRACE + ASK_HOST_DEADLINE_MARGIN, max_turns=max_turns, permission_mode="dontAsk",

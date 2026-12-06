@@ -98,14 +98,15 @@ def make_private_cwd() -> str:
 
 
 def build_local_plan(*, grok_path: str, cwd: str, prompt: str, model, max_turns: int,
-                     timeout_sec: float, native_structured: tuple[str, str] | None = None) -> LocalPlan:
+                     timeout_sec: float, native_structured: tuple[str, str] | None = None,
+                     resume_session: str | None = None) -> LocalPlan:
     if not _ASK_DIR.match(cwd):
         raise RunnerError("cwd_invalid", "cwd must be a fresh /tmp/gbbb-ask-<hex16> dir")
     try:
         wsl = build_wsl_grok_ask_plan(task_id="local", distro="Ubuntu", user="localuser",
                                       grok_path=grok_path, cwd=cwd, prompt=prompt,
                                       max_turns=max_turns, timeout_sec=timeout_sec, model=model,
-                                      native_structured=native_structured)
+                                      native_structured=native_structured, resume_session=resume_session)
     except PlanError as exc:
         raise RunnerError(exc.code, exc.message) from None
     guest = tuple(wsl.argv[wsl.argv.index("--exec") + 1:])
@@ -167,7 +168,7 @@ def _kill_group(pgid: int) -> str:
 
 
 def run_local(plan: LocalPlan, *, show_answer: bool = False, capture_text: bool = False,
-              structured_channel: bool = False) -> dict:
+              structured_channel: bool = False, capture_session: bool = False) -> dict:
     """Run once. Never retries. Returns a redacted status dict (no prompt/paths/session)."""
     require_posix_nonroot()
     p = subprocess.Popen(list(plan.argv), cwd=plan.cwd, env=_minimal_env(), stdin=subprocess.DEVNULL,
@@ -242,6 +243,8 @@ def run_local(plan: LocalPlan, *, show_answer: bool = False, capture_text: bool 
         res["structured_state"] = structured["state"]
         if structured["state"] == "value":
             res["structured_value"] = structured["value"]
+    if capture_session and summary.session_id:
+        res["captured_session"] = summary.session_id
     return res
 
 

@@ -99,6 +99,26 @@ def run_doctor(*, mode: str = "fixture", state_db: str | None = None,
                       + (" (Linux box/WSL guest - this cannot diagnose a Windows PC)."
                          if loc != "windows_host" else " (Windows host)."))
     checks += _discovery_checks(report, diags)
+    from .collab import CHECKS
+    from .model_select import default_settings_path
+    from .preferences import default_preferences_path
+    aliases = "absent"
+    settings_path = default_settings_path()
+    if settings_path.is_file() and not settings_path.is_symlink():
+        aliases = "present"
+    checks.append(_check(
+        "invoke_transport", "ok",
+        "Windows sends one JSON object through wsl.exe --exec to invoke. "
+        "A POSIX process can run invoke directly. No port is opened.",
+        catalog=sorted(CHECKS)))
+    checks.append(_check(
+        "bridge_preferences", "ok" if default_preferences_path().is_file() else "absent",
+        "Bridge preferences only. Grok configuration is not read or written."))
+    checks.append(_check(
+        "model_aliases", aliases,
+        "Bridge-declared aliases are not verified against Grok. grok models is not run."))
+    checks.append(_check(
+        "grok_config", "ok", "This doctor does not read or write Grok's own configuration."))
     checks.append(_state_check(state_db))
     checks.append(_check("model_auth", "unknown",
                          "Not checked: doctor never reads credentials or calls the model"))

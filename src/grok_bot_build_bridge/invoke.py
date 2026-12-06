@@ -19,7 +19,10 @@ from typing import Any
 SCHEMA = "gbbb.invoke/v1"
 MAX_ENVELOPE_BYTES = 16 * 1024
 APPLY_MAX_ENVELOPE_BYTES = 64 * 1024
-_OPS = frozenset({"ask", "ask-context", "propose", "apply"})
+_OPS = frozenset({
+    "ask", "ask-context", "propose", "apply",
+    "task-open", "task-status", "task-continue", "task-propose", "task-apply", "task-check",
+})
 _COMMON = frozenset({
     "schema", "op", "executable", "model", "timeout_sec", "max_turns",
     "execute", "allow_model_call", "confirm_send", "show_answer",
@@ -34,6 +37,15 @@ _APPLY = frozenset({
     "schema", "op", "source", "file", "replacement", "base_sha256", "show_diff", "confirm_apply",
     "proposal_token", "replacement_format",
 })
+_TASK_OPEN = _COMMON | {"source", "files", "goal", "show_report", "turns_max"}
+_TASK_STATUS = frozenset({"schema", "op", "task_id"})
+_TASK_CONTINUE = _COMMON | {"task_id", "follow_up", "show_report"}
+_TASK_PROPOSE = (_COMMON - {"show_answer"}) | {
+    "task_id", "instruction", "files", "show_proposal", "return_replacement", "save_proposal",
+    "replacement_format",
+}
+_TASK_APPLY = frozenset({"schema", "op", "task_id", "show_diff", "confirm_apply"})
+_TASK_CHECK = frozenset({"schema", "op", "task_id", "check", "execute", "confirm_send"})
 _FORMATS = ("json-v1", "literal-v1", "native-schema-v1")
 _MODEL_KEYS = frozenset({"id", "kind", "expect_usage_keys"})
 _EXE_BAD = set(";&|$`<>(){}[]!*?~#\\\"'\n\r\t ")
@@ -88,13 +100,31 @@ def parse_envelope(raw: bytes) -> dict:
         raise InvokeError("schema_invalid", f"schema must be {SCHEMA}")
     op = obj.get("op")
     if op not in _OPS:
-        raise InvokeError("schema_invalid", "op must be ask, ask-context, propose, or apply")
-    allowed = {"ask": _ASK, "ask-context": _CONTEXT, "propose": _PROPOSE, "apply": _APPLY}[op]
+        raise InvokeError("schema_invalid", "op must be ask, ask-context, propose, apply, or a task-* op")
+    allowed = {
+        "ask": _ASK, "ask-context": _CONTEXT, "propose": _PROPOSE, "apply": _APPLY,
+        "task-open": _TASK_OPEN, "task-status": _TASK_STATUS, "task-continue": _TASK_CONTINUE,
+        "task-propose": _TASK_PROPOSE, "task-apply": _TASK_APPLY, "task-check": _TASK_CHECK,
+    }[op]
     if set(obj) - allowed:
         raise InvokeError("schema_invalid", "envelope has unknown fields")
     if op == "apply":
         if not {"source", "file", "replacement"} <= set(obj):
             raise InvokeError("schema_invalid", "apply requires source, file, and replacement")
+        return obj
+    if op == "task-open" and not {"executable", "model", "source", "files", "goal"} <= set(obj):
+        raise InvokeError("schema_invalid", "task-open requires executable, model, source, files, and goal")
+    if op == "task-status" and "task_id" not in obj:
+        raise InvokeError("schema_invalid", "task-status requires task_id")
+    if op == "task-continue" and not {"task_id", "follow_up"} <= set(obj):
+        raise InvokeError("schema_invalid", "task-continue requires task_id and follow_up")
+    if op == "task-propose" and not {"task_id", "instruction"} <= set(obj):
+        raise InvokeError("schema_invalid", "task-propose requires task_id and instruction")
+    if op == "task-apply" and "task_id" not in obj:
+        raise InvokeError("schema_invalid", "task-apply requires task_id")
+    if op == "task-check" and not {"task_id", "check"} <= set(obj):
+        raise InvokeError("schema_invalid", "task-check requires task_id and check")
+    if op.startswith("task-"):
         return obj
     if not {"executable", "model"} <= set(obj):
         raise InvokeError("schema_invalid", "executable and model are required")
@@ -361,7 +391,7 @@ def _apply_invoke(obj: dict) -> int:
 def run_invoke(raw: bytes) -> int:
     try:
         obj = parse_envelope(raw)
-        checked = None if obj["op"] == "apply" else _checked(obj)
+        checked = None if obj["op"] == "apply" or str(obj["op"]).startswith("task-") else _checked(obj)
     except InvokeError as exc:
         return _err(exc.code, exc.message)
     if os.name != "posix" or sys.platform == "win32":
@@ -372,6 +402,15 @@ def run_invoke(raw: bytes) -> int:
             return _apply_invoke(obj)
         except InvokeError as exc:
             return _err(exc.code, exc.message)
+    if str(obj["op"]).startswith("task-"):
+        from .collab import CollabError, run_task
+        try:
+            body, code = run_task(obj)
+        except CollabError as exc:
+            return _err(exc.code, exc.message)
+        except InvokeError as exc:
+            return _err(exc.code, exc.message)
+        return _out(body, code)
     try:
         info = _prepare(obj, checked)
     except InvokeError as exc:

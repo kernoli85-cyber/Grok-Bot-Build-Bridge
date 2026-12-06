@@ -1,6 +1,6 @@
 # Invoke from a Windows desktop through WSL
 
-`grok-bot-build-bridge invoke` is the supported way to run one text prompt, one bounded selected-context prompt, one **review-only file proposal**, or one **confirmed single-file apply** inside an already running WSL distro. Apply does not call Grok.
+`grok-bot-build-bridge invoke` is the supported way to run one text prompt, one bounded selected-context prompt, one review-only proposal, one confirmed apply, or a multi-call task inside an already running WSL distro. Task ops are specified in `docs/COLLAB.md`. Apply and task-apply do not call Grok.
 
 Windows does not install the package, does not change `PATH`, and does not start a login shell. Nothing listens on a port. No Tailscale account and no Grok config edit is required. ACP stays gated. A Windows source tree is not read; files must already be on the POSIX filesystem.
 
@@ -11,7 +11,7 @@ In the distro, as the non-root user who will run grok:
 ```bash
 python3 -m venv "$HOME/.venv"
 "$HOME/.venv/bin/python" -m pip install --upgrade pip
-"$HOME/.venv/bin/python" -m pip install /path/to/grok_bot_build_bridge-0.35.2-py3-none-any.whl
+"$HOME/.venv/bin/python" -m pip install /path/to/grok_bot_build_bridge-0.36.0-py3-none-any.whl
 ```
 
 The absolute path `$HOME/.venv/bin/grok-bot-build-bridge` is the only companion path Windows needs. The first dry-run creates `$HOME/.config/grok-bot-build-bridge/consent.key` (mode 0600). There is no model-settings file for this command. The model id and the expected `modelUsage` key travel in the request.
