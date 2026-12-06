@@ -99,18 +99,16 @@ def run_doctor(*, mode: str = "fixture", state_db: str | None = None,
                       + (" (Linux box/WSL guest - this cannot diagnose a Windows PC)."
                          if loc != "windows_host" else " (Windows host)."))
     checks += _discovery_checks(report, diags)
-    from .collab import CHECKS
+    from .collab import invoke_plan
     from .model_select import default_settings_path
     from .preferences import default_preferences_path
     aliases = "absent"
     settings_path = default_settings_path()
     if settings_path.is_file() and not settings_path.is_symlink():
         aliases = "present"
+    plan = invoke_plan(live=(mode == "live"))
     checks.append(_check(
-        "invoke_transport", "ok",
-        "Windows sends one JSON object through wsl.exe --exec to invoke. "
-        "A POSIX process can run invoke directly. No port is opened.",
-        catalog=sorted(CHECKS)))
+        "invoke_transport", "ok", plan["note"], invoke_plan=plan))
     checks.append(_check(
         "bridge_preferences", "ok" if default_preferences_path().is_file() else "absent",
         "Bridge preferences only. Grok configuration is not read or written."))

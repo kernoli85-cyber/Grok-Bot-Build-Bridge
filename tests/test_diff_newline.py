@@ -122,7 +122,7 @@ def test_propose_and_apply_preview_show_missing_lf_without_writing(monkeypatch, 
     apply_body["confirm_apply"] = preview["apply_token"]
     apply_body["show_diff"] = False
     code, bad = _run(apply_body, capsys)
-    assert code == 2 and bad["error"]["code"] == "consent_mismatch" and path.read_bytes() == before
+    assert code == 2 and bad["error"]["code"] == "confirm_flag_mismatch" and path.read_bytes() == before
     apply_body["show_diff"] = True
     code, wrote = _run(apply_body, capsys)
     assert code == 0 and wrote["source_writes"] is True and path.read_bytes() == REPL.encode()

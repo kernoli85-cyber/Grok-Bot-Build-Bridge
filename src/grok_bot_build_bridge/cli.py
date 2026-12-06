@@ -310,7 +310,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
     from .collab import CollabError, run_setup
     try:
         rep = run_setup(live=bool(args.live), save=bool(args.save), desired=args.desired,
-                        default_backend=args.default_backend, overwrite=bool(args.overwrite))
+                        default_backend=args.default_backend, overwrite=bool(args.overwrite),
+                        probe_alias_name=args.probe_alias, probe_executable=args.executable)
     except CollabError as exc:
         if args.format == "text":
             sys.stdout.write(f"Error ({exc.code}): {exc.message}\n")
@@ -1232,6 +1233,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Discovery is read-only; this binary does not install Grok Build or WSL."
         ),
     )
+    p.add_argument("--version", action="version", version=f"grok-bot-build-bridge {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("version", help="Print package version").set_defaults(func=cmd_version)
     p_hp = sub.add_parser(
@@ -1455,6 +1457,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--desired", choices=["native", "wsl", "both"])
     p_setup.add_argument("--default-backend", choices=["native", "wsl"])
     p_setup.add_argument("--overwrite", action="store_true")
+    p_setup.add_argument("--probe-alias", default=None, help="Opt-in: one model call that reports usage-key names")
+    p_setup.add_argument("--executable", default=None, help="Absolute grok path for --probe-alias")
     p_setup.add_argument("--format", choices=["json", "text"], default="json")
     p_setup.set_defaults(func=cmd_setup)
 

@@ -348,6 +348,32 @@ def structured_output_status(stdout: str | bytes | None) -> dict[str, Any]:
     return {"state": "value", "value": value}
 
 
+def usage_key_names(stdout: str | bytes | None) -> list[str]:
+    """ModelUsage key names only. Empty when the result is not an object."""
+    from ..model_select import MODEL_ID_RE
+    if not stdout:
+        return []
+    if isinstance(stdout, bytes):
+        try:
+            stdout = stdout.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return []
+    try:
+        obj = json.loads(stdout.strip())
+    except (ValueError, RecursionError):
+        return []
+    usage = obj.get("modelUsage") if isinstance(obj, dict) else None
+    if not isinstance(usage, dict):
+        return []
+    names = []
+    for key in usage:
+        if isinstance(key, str) and MODEL_ID_RE.match(key) and ".." not in key and "//" not in key:
+            names.append(key)
+        if len(names) >= 32:
+            break
+    return names
+
+
 def result_text(stdout: str | bytes | None) -> str | None:
     """Answer string from the same field the result parser uses. Not for display or storage."""
     return result_text_meta(stdout)["text"]

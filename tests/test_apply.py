@@ -75,7 +75,7 @@ def test_preview_then_confirm_preserves_mode_and_reports_write(monkeypatch, tmp_
     sent = _body(src, content, base_sha256=preview["base_sha256"], confirm_apply=preview["apply_token"],
                  show_diff=True)
     code, mismatch = _run(sent, capsys)
-    assert code == 2 and mismatch["error"]["code"] == "consent_mismatch"
+    assert code == 2 and mismatch["error"]["code"] == "confirm_flag_mismatch"
     assert path.read_text().endswith("return a - b\n")
     sent["show_diff"] = False
     code, done = _run(sent, capsys)

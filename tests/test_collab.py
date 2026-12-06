@@ -95,11 +95,19 @@ def test_task_round_trip_and_setup(monkeypatch, tmp_path, capsys):
     opened = {
         "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
         "source": str(src), "files": ["calc.py", "extra.py"], "goal": "Explain add.",
-        "turns_max": 2, "show_report": True,
+        "turns_max": 4,
     }
+    code, gated = _run(dict(opened, execute=True, confirm_send="0" * 32), capsys)
+    assert code == 2 and gated["error"]["code"] == "model_call_gated" and not calls.exists()
+    code, bad_type = _run(dict(opened, execute="no"), capsys)
+    assert code == 2 and bad_type["error"]["code"] == "field_invalid"
+    code, bad_time = _run(dict(opened, timeout_sec=99999), capsys)
+    assert code == 2 and bad_time["error"]["code"] == "field_invalid"
     code, dry = _run(opened, capsys)
     assert code == 0 and dry["model_call"] is False and "consent_token" in dry and not calls.exists()
-    sent = dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"])
+    assert dry["context"]["per_file_bytes"] and dry["context"]["budget_bytes"] > 0
+    sent = dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"],
+                show_report=True)
     code, task = _run(sent, capsys)
     blob = json.dumps(task)
     assert code == 0 and task["has_session"] is True and task["turn"] == 1
@@ -110,13 +118,12 @@ def test_task_round_trip_and_setup(monkeypatch, tmp_path, capsys):
     code, status = _run({"schema": "gbbb.invoke/v1", "op": "task-status", "task_id": task["task_id"]}, capsys)
     assert code == 0 and status["phase"] == "open" and "sess-demo-1" not in json.dumps(status)
     follow = {"schema": "gbbb.invoke/v1", "op": "task-continue", "task_id": task["task_id"],
-              "follow_up": "What remains?", "show_report": True}
+              "follow_up": "What remains?"}
     code, cdry = _run(follow, capsys)
-    sent = dict(follow, execute=True, allow_model_call=True, confirm_send=cdry["consent_token"])
+    sent = dict(follow, execute=True, allow_model_call=True, confirm_send=cdry["consent_token"],
+                show_report=True)
     code, cont = _run(sent, capsys)
     assert code == 0 and cont["turn"] == 2 and "Turn 2" in cont["report"] and calls.read_text() == "2"
-    code, capped = _run(follow, capsys)
-    assert code == 2 and capped["error"]["code"] == "turn_cap" and calls.read_text() == "2"
     propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
                "instruction": "Change both files.", "save_proposal": True, "return_replacement": True}
     code, pdry = _run(propose, capsys)
@@ -124,7 +131,7 @@ def test_task_round_trip_and_setup(monkeypatch, tmp_path, capsys):
     code, prop = _run(sent, capsys)
     assert code == 0 and prop["proposal_saved"] is True and prop["source_writes"] is False
     assert {path.name: path.read_bytes() for path in src.iterdir()} == before
-    apply = {"schema": "gbbb.invoke/v1", "op": "task-apply", "task_id": task["task_id"], "show_diff": True}
+    apply = {"schema": "gbbb.invoke/v1", "op": "task-apply", "task_id": task["task_id"]}
     (src / "extra.py").write_text("changed\n")
     code, bad = _run(apply, capsys)
     assert code == 2 and bad["error"]["code"] == "proposal_base_changed"
@@ -132,29 +139,78 @@ def test_task_round_trip_and_setup(monkeypatch, tmp_path, capsys):
     (src / "extra.py").write_text("alpha\n")
     code, preview = _run(apply, capsys)
     assert code == 0 and preview["source_writes"] is False and preview["partial"] is False
+    mismatched = dict(apply, show_diff=True, confirm_apply=preview["apply_token"])
+    code, flag = _run(mismatched, capsys)
+    assert code == 2 and flag["error"]["code"] == "confirm_flag_mismatch"
+    assert (src / "calc.py").read_text().endswith("return a - b\n")
     apply["confirm_apply"] = preview["apply_token"]
     code, done = _run(apply, capsys)
     assert code == 0 and done["applied"] is True and done["files_written"] == ["calc.py", "extra.py"]
     assert (src / "calc.py").read_text().endswith("return a + b\n")
     assert (src / "extra.py").read_text() == "beta\n"
+    follow2 = dict(follow, follow_up="After apply.")
+    code, cdry = _run(follow2, capsys)
+    sent = dict(follow2, execute=True, allow_model_call=True, confirm_send=cdry["consent_token"])
+    code, after = _run(sent, capsys)
+    assert code == 0 and after["phase"] == "applied"
+    code, capped = _run(follow2, capsys)
+    assert code == 2 and capped["error"]["code"] == "turn_cap"
     refused = {"schema": "gbbb.invoke/v1", "op": "task-check", "task_id": task["task_id"], "check": "bash"}
     code, err = _run(refused, capsys)
     assert code == 2 and err["error"]["code"] == "check_refused"
 
     def fake(argv, cwd):
-        assert argv[0] == "pytest" and cwd == str(src)
+        assert argv[1:3] == ["-m", "pytest"] and argv[0] == sys.executable and cwd == str(src)
         return {"exit_code": 0, "stdout": "1 passed", "stdout_cut": False}
 
     import grok_bot_build_bridge.collab as collab
     monkeypatch.setattr(collab, "_CHECK_RUNNER", fake)
     check = {"schema": "gbbb.invoke/v1", "op": "task-check", "task_id": task["task_id"], "check": "pytest-quiet"}
     code, cdry = _run(check, capsys)
-    assert code == 0 and cdry["argv"][0] == "pytest" and cdry["model_call"] is False
+    assert code == 0 and cdry["argv"][:3] == ["<python>", "-m", "pytest"] and cdry["model_call"] is False
     sent = dict(check, execute=True, confirm_send=cdry["consent_token"])
     code, checked = _run(sent, capsys)
     assert code == 0 and checked["check"]["stdout"] == "1 passed"
     home = tmp_path / "home"
     rep = run_setup(save=True, desired="wsl")
     assert rep["saved"] is True and rep["grok_config"] == "not read and not written"
+    assert rep["invoke_plan"]["mode"] == "example" and "<distro>" in rep["invoke_plan"]["argv"]
     assert rep["model_aliases_verified"] is False and not (home / ".grok").exists()
     assert (tmp_path / "config" / "grok-bot-build-bridge" / "preferences.json").is_file()
+    live = run_setup(live=True)
+    assert live["invoke_plan"]["mode"] == "detected" and live["invoke_plan"] != rep["invoke_plan"]
+
+
+def test_versioned_grok_symlink_is_kept_for_later_turns(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    dummy, _calls = _dummy(tmp_path)
+    target = dummy.parent / "grok-1.2.3-bin"
+    dummy.rename(target)
+    link = dummy.parent / "grok"
+    link.symlink_to(target.name)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(link), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Explain add.", "turns_max": 2,
+    }
+    code, dry = _run(opened, capsys)
+    sent = dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"])
+    code, task = _run(sent, capsys)
+    assert code == 0, task
+    stored = json.loads((tmp_path / "config" / "grok-bot-build-bridge" / "tasks" /
+                         f"{task['task_id']}.json").read_text())
+    assert stored["executable"].endswith("/grok")
+    assert stored["executable_realpath"].endswith("/grok-1.2.3-bin")
+    follow = {"schema": "gbbb.invoke/v1", "op": "task-continue", "task_id": task["task_id"],
+              "follow_up": "Continue."}
+    code, cdry = _run(follow, capsys)
+    sent = dict(follow, execute=True, allow_model_call=True, confirm_send=cdry["consent_token"])
+    code, cont = _run(sent, capsys)
+    assert code == 0 and cont["turn"] == 2, cont
+
+
+def test_version_flag():
+    from grok_bot_build_bridge import cli
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--version"])
+    assert exc.value.code == 0

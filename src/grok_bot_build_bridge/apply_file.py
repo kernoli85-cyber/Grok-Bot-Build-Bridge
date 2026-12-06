@@ -398,6 +398,10 @@ def run_apply(*, source: str, file: str, replacement: str, key: bytes, show_diff
     expected = apply_token(key, opened, replacement, show_diff=show_diff, lineage=lineage,
                            proposal_token=bound_token, replacement_format=bound_format)
     if not hmac.compare_digest(confirm_apply, expected):
+        other = apply_token(key, opened, replacement, show_diff=not show_diff, lineage=lineage,
+                            proposal_token=bound_token, replacement_format=bound_format)
+        if hmac.compare_digest(confirm_apply, other):
+            raise ApplyError("confirm_flag_mismatch", "show_diff does not match the preview")
         raise ApplyError("consent_mismatch", "token does not match this file, path, and replacement")
     if opened.text == replacement:
         body = _common(opened, replacement, **fields)
@@ -495,6 +499,9 @@ def run_apply_set(*, source: str, replacements: dict[str, str], key: bytes, base
         body.update(mode="preview", applied=False, partial=False, source_writes=False, files_written=[])
         return body, 0
     if not hmac.compare_digest(confirm_apply, token):
+        other = _set_token(key, source, opened, replacements, proposal_token, show_diff=not show_diff)
+        if hmac.compare_digest(confirm_apply, other):
+            raise ApplyError("confirm_flag_mismatch", "show_diff does not match the preview")
         raise ApplyError("consent_mismatch", "token does not match this reviewed set")
     written: list[str] = []
     try:
