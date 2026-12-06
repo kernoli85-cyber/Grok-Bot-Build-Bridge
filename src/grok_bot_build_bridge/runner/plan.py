@@ -522,6 +522,8 @@ def build_wsl_grok_ask_plan(
     max_turns: int = 1,
     timeout_sec: float = 180.0,
     model: "ModelChoice | None" = None,
+    native_structured: tuple[str, str] | None = None,
+    resume_session: str | None = None,
 ) -> ApprovedExecutionPlan:
     """Text-only single prompt via wsl.exe with the smoke's isolation flags/deny rules.
 
@@ -529,8 +531,9 @@ def build_wsl_grok_ask_plan(
     cwd /tmp/gbbb-ask-<random>. Generic answers: no fixed expected text.
     """
     c = (cwd or "").strip()
-    if not _ASK_CWD.match(c):
-        raise PlanError("ask_cwd_invalid", "ask cwd must be a fresh /tmp/gbbb-ask-<random> dir")
+    from ..state.paths import is_task_cwd
+    if not (_ASK_CWD.match(c) or is_task_cwd(c)):
+        raise PlanError("ask_cwd_invalid", "ask cwd must be a fresh /tmp/gbbb-ask-<random> dir or this user's task directory")
     if isinstance(max_turns, bool) or not isinstance(max_turns, int) or not 1 <= max_turns <= ASK_MAX_TURNS_LIMIT:
         raise PlanError("max_turns_invalid", f"max_turns must be an int 1..{ASK_MAX_TURNS_LIMIT}")
     t = float(timeout_sec)
@@ -559,8 +562,23 @@ def build_wsl_grok_ask_plan(
             "--exec", ASK_GUEST_TIMEOUT, "-k", str(ASK_GUEST_KILL_GRACE), guest,
             "/usr/bin/env", *GROK_SMOKE_ENV, *ASK_EXTRA_ENV, smoke.executable)
     tail = ("--cwd", c, *model_flags, *flags, *deny)
-    _reject_forbidden(head + tail)  # prompt is a value, not a flag; checked separately
-    argv = (*head, "--single", p, *tail)
+    native_argv: tuple[str, ...] = ()
+    if native_structured is not None:
+        system, schema = native_structured
+        for label, value in (("system", system), ("schema", schema)):
+            if not isinstance(value, str) or not value or any(ord(ch) < 32 for ch in value):
+                raise PlanError("native_structured_invalid", f"{label} text is empty or has control characters")
+            if any(ch in value for ch in ("|", ";", "&", ">", "<", "`")):
+                raise PlanError("native_structured_invalid", f"{label} text has shell metacharacters")
+        native_argv = ("--verbatim", "--system-prompt-override", system, "--json-schema", schema)
+    resume_argv: tuple[str, ...] = ()
+    if resume_session is not None:
+        from .grok_result import _SESSION_RE
+        if not isinstance(resume_session, str) or not _SESSION_RE.fullmatch(resume_session):
+            raise PlanError("resume_invalid", "resume session id is not an allowed token")
+        resume_argv = ("--resume", resume_session)
+    _reject_forbidden(head + tail + native_argv + resume_argv)  # prompt and schema values are checked separately
+    argv = (*head, *native_argv, *resume_argv, "--single", p, *tail)
     return ApprovedExecutionPlan(
         task_id=smoke.task_id, backend="wsl", cwd=c, executable=smoke.executable, argv=argv,
         timeout_sec=t + ASK_GUEST_KILL_GRACE + ASK_HOST_DEADLINE_MARGIN, max_turns=max_turns, permission_mode="dontAsk",

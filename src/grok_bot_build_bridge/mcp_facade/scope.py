@@ -33,9 +33,10 @@ def runtime_location() -> dict[str, Any]:
     plat = sys.platform
     if plat.startswith("win"):
         loc: str = "windows_host"
+    elif plat.startswith("linux") and (os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP")):
+        loc = "wsl"
     elif plat.startswith("linux"):
-        # Bot BOX and WSL both report linux; label as box/linux so callers
-        # do not assume Windows Build discovery will succeed.
+        # A Linux process that is not WSL. Callers must not assume this is the user's PC.
         loc = "box_or_linux"
     elif plat == "darwin":
         loc = "darwin"

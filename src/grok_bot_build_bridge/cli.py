@@ -73,16 +73,17 @@ def _report_to_dict(report: DiscoveryReport) -> dict:
 
 def cmd_discover_demo(_args: argparse.Namespace) -> int:
     """Deterministic demo using packaged fixtures - no host probing."""
+    from .demo_facts import DEMO_GROK, DEMO_USER
     from .resources import fixture_text
 
     wsl_list = fixture_text("wsl_list_v_running.txt")
-    # Simulate measured host: native absent, WSL okern ready
+    # Synthetic demo only: native absent, fictional WSL user ready
     cand = nonroot_ready(
         distro="Ubuntu",
-        user="okern",
+        user=DEMO_USER,
         uid=1000,
         distro_state="Running",
-        grok_path="/home/okern/.local/bin/grok",
+        grok_path=DEMO_GROK,
         version_text="grok 1.0.70 (f50904eaee6c) [stable]",
     )
     report = classify_discovery(
@@ -163,12 +164,14 @@ def cmd_plan_demo(_args: argparse.Namespace) -> int:
     from .models import JobRequest, RoutingError
     from .routing import plan_job
 
+    from .demo_facts import DEMO_GROK, DEMO_HOME, DEMO_USER
+
     cand = nonroot_ready(
         distro="Ubuntu",
-        user="okern",
+        user=DEMO_USER,
         uid=1000,
         distro_state="Running",
-        grok_path="/home/okern/.local/bin/grok",
+        grok_path=DEMO_GROK,
         version_text="grok 1.0.70 (f50904eaee6c) [stable]",
     )
     report = classify_discovery(
@@ -181,7 +184,7 @@ def cmd_plan_demo(_args: argparse.Namespace) -> int:
         JobRequest(
             task_id="demo-task",
             prompt="explain API in ./src (read-only)",
-            cwd="/home/okern/proj",
+            cwd=DEMO_HOME + "/proj",
             max_turns=3,
             deny_rules=("Bash(rm *)",),
         ),
@@ -301,6 +304,49 @@ def cmd_repo_plan(args: argparse.Namespace) -> int:
         json.dump(plan, sys.stdout, indent=2)
         sys.stdout.write("\n")
     return 0 if plan["status"] in {"planned", "partial"} else 2
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    from .collab import CollabError, run_setup
+    try:
+        rep = run_setup(live=bool(args.live), save=bool(args.save), desired=args.desired,
+                        default_backend=args.default_backend, overwrite=bool(args.overwrite),
+                        probe_alias_name=args.probe_alias, probe_executable=args.executable,
+                        confirm_probe=bool(args.confirm_probe))
+    except CollabError as exc:
+        if args.format == "text":
+            sys.stdout.write(f"Error ({exc.code}): {exc.message}\n")
+        else:
+            json.dump({"error": {"code": exc.code, "message": exc.message}}, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+        return 2
+    if args.format == "text":
+        plan = rep["invoke_plan"]
+        pasted = " ".join(plan["argv"])
+        py = rep.get("pytest") or {}
+        if not py.get("probed"):
+            pytest_line = "Pytest: not probed"
+        elif py.get("available"):
+            pytest_line = f"Pytest: available via {py.get('python')}"
+        else:
+            pytest_line = f"Pytest: {py.get('reason')} via {py.get('python')}"
+        suggested = ""
+        if py.get("suggested_python"):
+            suggested = f"Suggested task-check python: {py['suggested_python']}\n"
+        sys.stdout.write(
+            f"Setup ({rep['mode']}) on {rep['runtime_location']}.\n"
+            f"Grok config: {rep['grok_config']}.\n"
+            f"Grok binary: {plan.get('grok')}\n"
+            f"{pytest_line}\n"
+            f"Aliases declared: {len(rep['model_aliases'])} (not verified).\n"
+            f"Saved: {rep['saved']}.\n"
+            f"{plan['note']}\n"
+            f"{suggested}"
+            f"Paste:\n{pasted}\n")
+    else:
+        json.dump(rep, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    return 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -1010,12 +1056,14 @@ def cmd_onboard(args: argparse.Namespace) -> int:
         from .resources import fixture_text
 
         wsl_list = fixture_text("wsl_list_v_running.txt")
+        from .demo_facts import DEMO_GROK, DEMO_USER
+
         cand = nonroot_ready(
             distro="Ubuntu",
-            user="okern",
+            user=DEMO_USER,
             uid=1000,
             distro_state="Running",
-            grok_path="/home/okern/.local/bin/grok",
+            grok_path=DEMO_GROK,
             version_text="grok 1.0.70 (f50904eaee6c) [stable]",
         )
         report = classify_discovery(
@@ -1203,6 +1251,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Discovery is read-only; this binary does not install Grok Build or WSL."
         ),
     )
+    p.add_argument("--version", action="version", version=f"grok-bot-build-bridge {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("version", help="Print package version").set_defaults(func=cmd_version)
     p_hp = sub.add_parser(
@@ -1413,7 +1462,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.set_defaults(func=cmd_ask)
 
     from .context_cli import add_parser as _ctx_add
+    from .invoke import cmd_invoke
+
     _ctx_add(sub)
+    sub.add_parser(
+        "invoke",
+        help="JSON stdin envelope: ask, propose, apply, or a task op inside POSIX/WSL",
+    ).set_defaults(func=cmd_invoke)
+    p_setup = sub.add_parser("setup", help="Guided setup report. Writes only bridge preferences, and only with --save")
+    p_setup.add_argument("--live", action="store_true", help="Probe this machine. Default is packaged fixture data")
+    p_setup.add_argument("--save", action="store_true", help="Write bridge preferences.json")
+    p_setup.add_argument("--desired", choices=["native", "wsl", "both"])
+    p_setup.add_argument("--default-backend", choices=["native", "wsl"])
+    p_setup.add_argument("--overwrite", action="store_true")
+    p_setup.add_argument("--probe-alias", default=None, help="Plan an alias probe. Add --confirm-probe to run one model call")
+    p_setup.add_argument("--confirm-probe", action="store_true", help="Run the alias probe planned by --probe-alias")
+    p_setup.add_argument("--executable", default=None, help="Absolute grok path for --probe-alias")
+    p_setup.add_argument("--format", choices=["json", "text"], default="json")
+    p_setup.set_defaults(func=cmd_setup)
 
     p_ms = sub.add_parser("model-settings", help="Owner's bridge model preference and aliases (local file only; no Grok call)")
     p_ms.add_argument("--settings", default=None, help="Path (default: user config dir model_settings.json)")

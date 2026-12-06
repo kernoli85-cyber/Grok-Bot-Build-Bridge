@@ -1,0 +1,500 @@
+"""Task open/continue/propose/apply/check and setup. Offline dummies only."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+
+import pytest
+
+from grok_bot_build_bridge.collab import run_setup
+from grok_bot_build_bridge.invoke import run_invoke
+from grok_bot_build_bridge.runner.plan import build_wsl_grok_ask_plan
+
+pytestmark = pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="POSIX non-root")
+MODEL = {"id": "LM-Studio", "kind": "custom_local", "expect_usage_keys": ["provider-model-id"]}
+
+
+def _env(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    (tmp_path / "home").mkdir()
+
+
+def _run(raw, capsys):
+    code = run_invoke(json.dumps(raw).encode())
+    return code, json.loads(capsys.readouterr().out)
+
+
+def _tree(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    os.chmod(src, 0o755)
+    (src / "calc.py").write_text("def add(a, b):\n    return a - b\n")
+    (src / "extra.py").write_text("alpha\n")
+    for path in src.iterdir():
+        os.chmod(path, 0o644)
+    return src
+
+
+def _dummy(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir(mode=0o755)
+    calls = tmp_path / "calls"
+    dummy = bindir / "grok"
+    proposal = json.dumps({
+        "schema": "gbbb.file_replacements/v1",
+        "files": [
+            {"path": "calc.py", "content": "def add(a, b):\n    return a + b\n"},
+            {"path": "extra.py", "content": "beta\n"},
+        ],
+    })
+    dummy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, os, sys\n"
+        f"p = {str(calls)!r}\n"
+        "n = int(open(p).read()) if os.path.exists(p) else 0\n"
+        "open(p, 'w').write(str(n + 1))\n"
+        "prompt = sys.argv[sys.argv.index('--single') + 1]\n"
+        "cwd = sys.argv[sys.argv.index('--cwd') + 1]\n"
+        "assert '--sandbox' in sys.argv and 'MCPTool' in sys.argv and '--deny' in sys.argv\n"
+        "assert sys.argv[sys.argv.index('--max-turns') + 1] == '1'\n"
+        "base = {'stopReason': 'end_turn', 'num_turns': 1, 'usage': {'input_tokens': 1, 'output_tokens': 1},\n"
+        "        'modelUsage': {'provider-model-id': {}}}\n"
+        "if 'You propose' in prompt:\n"
+        "    base['text'] = " + json.dumps(proposal) + "\n"
+        "elif '--resume' in sys.argv:\n"
+        "    assert sys.argv[sys.argv.index('--resume') + 1] == 'sess-demo-1'\n"
+        "    assert open(cwd + '/kept.txt').read() == '1'\n"
+        "    base['text'] = 'Turn 2. No files edited.'\n"
+        "    base['sessionId'] = 'sess-demo-1'\n"
+        "else:\n"
+        "    assert '--resume' not in sys.argv and 'Task. Do not edit' in prompt\n"
+        "    open(cwd + '/kept.txt', 'w').write('1')\n"
+        "    base['text'] = 'Turn 1. No files edited.'\n"
+        "    base['sessionId'] = 'sess-demo-1'\n"
+        "print(json.dumps(base))\n")
+    dummy.chmod(0o755)
+    return dummy, calls
+
+
+def test_resume_flag_is_absent_unless_requested():
+    common = dict(task_id="t", distro="Ubuntu", user="gbbbdemo", grok_path="/usr/bin/grok",
+                  cwd="/tmp/gbbb-ask-0123456789abcdef", prompt="hello", max_turns=1, timeout_sec=60)
+    plain = build_wsl_grok_ask_plan(**common)
+    resumed = build_wsl_grok_ask_plan(**common, resume_session="sess-demo-1")
+    assert "--resume" not in plain.argv
+    assert resumed.argv[resumed.argv.index("--resume") + 1] == "sess-demo-1"
+    assert resumed.argv.count("--deny") == plain.argv.count("--deny") == 7
+
+
+def test_task_round_trip_and_setup(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    before = {path.name: path.read_bytes() for path in src.iterdir()}
+    dummy, calls = _dummy(tmp_path)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py", "extra.py"], "goal": "Explain add.",
+        "turns_max": 4,
+    }
+    code, gated = _run(dict(opened, execute=True, confirm_send="0" * 32), capsys)
+    assert code == 2 and gated["error"]["code"] == "model_call_gated" and not calls.exists()
+    code, bad_type = _run(dict(opened, execute="no"), capsys)
+    assert code == 2 and bad_type["error"]["code"] == "field_invalid"
+    code, bad_time = _run(dict(opened, timeout_sec=99999), capsys)
+    assert code == 2 and bad_time["error"]["code"] == "field_invalid"
+    code, dry = _run(opened, capsys)
+    assert code == 0 and dry["model_call"] is False and "consent_token" in dry and not calls.exists()
+    assert dry["context"]["per_file_bytes"] and dry["context"]["budget_bytes"] > 0
+    sent = dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"],
+                show_report=True)
+    code, task = _run(sent, capsys)
+    blob = json.dumps(task)
+    assert code == 0 and task["has_session"] is True and task["turn"] == 1
+    assert "sess-demo-1" not in blob and task["source_writes"] is False
+    assert {path.name: path.read_bytes() for path in src.iterdir()} == before
+    task_file = tmp_path / "config" / "grok-bot-build-bridge" / "tasks" / f"{task['task_id']}.json"
+    assert stat.S_IMODE(task_file.stat().st_mode) == 0o600
+    stored = json.loads(task_file.read_text())
+    session_cwd = stored["session_cwd"]
+    assert session_cwd.startswith(str(tmp_path / "state"))
+    assert "/gbbb-ask-" not in session_cwd and session_cwd.endswith(task["task_id"])
+    assert stat.S_IMODE(os.stat(session_cwd).st_mode) == 0o700
+    assert open(os.path.join(session_cwd, "kept.txt")).read() == "1"
+    code, status = _run({"schema": "gbbb.invoke/v1", "op": "task-status", "task_id": task["task_id"]}, capsys)
+    assert code == 0 and status["phase"] == "open" and "sess-demo-1" not in json.dumps(status)
+    follow = {"schema": "gbbb.invoke/v1", "op": "task-continue", "task_id": task["task_id"],
+              "follow_up": "What remains?"}
+    code, cdry = _run(follow, capsys)
+    sent = dict(follow, execute=True, allow_model_call=True, confirm_send=cdry["consent_token"],
+                show_report=True)
+    code, cont = _run(sent, capsys)
+    assert code == 0 and cont["turn"] == 2 and "Turn 2" in cont["report"] and calls.read_text() == "2"
+    propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+               "instruction": "Change both files."}
+    code, flagged = _run(dict(propose, show_proposal=True), capsys)
+    assert code == 2 and flagged["error"]["code"] == "field_invalid"
+    code, pdry = _run(propose, capsys)
+    sent = dict(propose, execute=True, allow_model_call=True, confirm_send=pdry["consent_token"],
+                save_proposal=True, return_replacement=True, show_proposal=True)
+    code, prop = _run(sent, capsys)
+    assert code == 0 and prop["proposal_saved"] is True and prop["source_writes"] is False
+    assert {path.name: path.read_bytes() for path in src.iterdir()} == before
+    apply = {"schema": "gbbb.invoke/v1", "op": "task-apply", "task_id": task["task_id"]}
+    (src / "extra.py").write_text("changed\n")
+    code, bad = _run(apply, capsys)
+    assert code == 2 and bad["error"]["code"] == "proposal_base_changed"
+    assert (src / "calc.py").read_text().endswith("return a - b\n")
+    (src / "extra.py").write_text("alpha\n")
+    code, preview = _run(apply, capsys)
+    assert code == 0 and preview["source_writes"] is False and preview["partial"] is False
+    mismatched = dict(apply, show_diff=True, confirm_apply=preview["apply_token"])
+    code, flag = _run(mismatched, capsys)
+    assert code == 2 and flag["error"]["code"] == "confirm_flag_mismatch"
+    assert (src / "calc.py").read_text().endswith("return a - b\n")
+    apply["confirm_apply"] = preview["apply_token"]
+    code, done = _run(apply, capsys)
+    assert code == 0 and done["applied"] is True and done["files_written"] == ["calc.py", "extra.py"]
+    assert (src / "calc.py").read_text().endswith("return a + b\n")
+    assert (src / "extra.py").read_text() == "beta\n"
+    follow2 = dict(follow, follow_up="After apply.")
+    code, cdry = _run(follow2, capsys)
+    sent = dict(follow2, execute=True, allow_model_call=True, confirm_send=cdry["consent_token"])
+    code, after = _run(sent, capsys)
+    assert code == 0 and after["phase"] == "applied"
+    code, capped = _run(follow2, capsys)
+    assert code == 2 and capped["error"]["code"] == "turn_cap"
+    refused = {"schema": "gbbb.invoke/v1", "op": "task-check", "task_id": task["task_id"], "check": "bash"}
+    code, err = _run(refused, capsys)
+    assert code == 2 and err["error"]["code"] == "check_refused"
+
+    def fake(argv, cwd):
+        assert argv[1:3] == ["-m", "pytest"] and argv[0] == sys.executable and cwd == str(src)
+        return {"exit_code": 0, "stdout": "1 passed", "stdout_cut": False}
+
+    import grok_bot_build_bridge.collab as collab
+    monkeypatch.setattr(collab, "_CHECK_RUNNER", fake)
+    check = {"schema": "gbbb.invoke/v1", "op": "task-check", "task_id": task["task_id"], "check": "pytest-quiet"}
+    code, cdry = _run(check, capsys)
+    assert code == 0 and cdry["argv"][:3] == ["<python>", "-m", "pytest"] and cdry["model_call"] is False
+    sent = dict(check, execute=True, confirm_send=cdry["consent_token"])
+    code, checked = _run(sent, capsys)
+    assert code == 0 and checked["check"]["stdout"] == "1 passed"
+    code, status = _run({"schema": "gbbb.invoke/v1", "op": "task-status", "task_id": task["task_id"]}, capsys)
+    assert code == 0 and status["phase"] == "applied"
+    code, closed = _run({"schema": "gbbb.invoke/v1", "op": "task-close", "task_id": task["task_id"]}, capsys)
+    assert code == 0 and not os.path.exists(session_cwd) and not task_file.exists()
+    home = tmp_path / "home"
+    rep = run_setup(save=True, desired="wsl")
+    assert rep["saved"] is True and rep["grok_config"] == "not read and not written"
+    assert rep["invoke_plan"]["mode"] == "example" and "<distro>" in rep["invoke_plan"]["argv"]
+    assert rep["invoke_plan"]["grok"] == "<path-ending-in-grok>"
+    assert rep["pytest"]["probed"] is False
+    assert rep["model_aliases_verified"] is False and not (home / ".grok").exists()
+    assert (tmp_path / "config" / "grok-bot-build-bridge" / "preferences.json").is_file()
+    live = run_setup(live=True)
+    assert live["invoke_plan"]["mode"] == "detected" and live["invoke_plan"] != rep["invoke_plan"]
+    assert live["pytest"]["probed"] is True and "python" in live["pytest"]
+
+
+def test_versioned_grok_symlink_is_kept_for_later_turns(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    dummy, _calls = _dummy(tmp_path)
+    target = dummy.parent / "grok-1.2.3-bin"
+    dummy.rename(target)
+    link = dummy.parent / "grok"
+    link.symlink_to(target.name)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(link), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Explain add.", "turns_max": 2,
+    }
+    code, dry = _run(opened, capsys)
+    sent = dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"])
+    code, task = _run(sent, capsys)
+    assert code == 0, task
+    stored = json.loads((tmp_path / "config" / "grok-bot-build-bridge" / "tasks" /
+                         f"{task['task_id']}.json").read_text())
+    assert stored["executable"].endswith("/grok")
+    assert stored["executable_realpath"].endswith("/grok-1.2.3-bin")
+    follow = {"schema": "gbbb.invoke/v1", "op": "task-continue", "task_id": task["task_id"],
+              "follow_up": "Continue."}
+    code, cdry = _run(follow, capsys)
+    sent = dict(follow, execute=True, allow_model_call=True, confirm_send=cdry["consent_token"])
+    code, cont = _run(sent, capsys)
+    assert code == 0 and cont["turn"] == 2, cont
+
+
+def test_check_preflight_names_a_missing_pytest(tmp_path):
+    script = tmp_path / "python"
+    script.write_text("#!/bin/sh\necho 'No module named pytest' >&2\nexit 1\n")
+    script.chmod(0o755)
+    from grok_bot_build_bridge.collab import CollabError, run_allowlisted_check
+    with pytest.raises(CollabError) as exc:
+        run_allowlisted_check("pytest-quiet", str(tmp_path), str(script))
+    assert exc.value.code == "check_unavailable"
+    assert exc.value.message == "pytest not importable"
+    assert "pytest" in exc.value.extra["stderr_tail"]
+
+
+def test_identity_and_timeout_are_top_level():
+    from grok_bot_build_bridge.collab import CollabError, _fail_result
+    with pytest.raises(CollabError) as mismatch:
+        _fail_result({"status": "needs_review", "error_code": "model_identity_mismatch",
+                      "model_identity": "mismatch", "reported_usage_keys": ["provider-model-id"]})
+    assert mismatch.value.code == "model_identity_mismatch"
+    assert mismatch.value.extra["reported_usage_keys"] == ["provider-model-id"]
+    assert "expect_usage_keys" in mismatch.value.extra["hint"]
+    with pytest.raises(CollabError) as timed:
+        _fail_result({"status": "needs_review", "error_code": "timeout"})
+    assert timed.value.code == "timeout" and "timeout_sec" in timed.value.extra["hint"]
+
+
+def test_invoke_plan_uses_the_discovered_grok():
+    from grok_bot_build_bridge.collab import invoke_plan
+    plan = invoke_plan(live=True, grok="/opt/example/bin/grok")
+    assert plan["grok"] == "/opt/example/bin/grok" and plan["mode"] == "detected"
+    example = invoke_plan(live=False, grok="/opt/example/bin/grok")
+    assert example["grok"] == "<path-ending-in-grok>" and example["mode"] == "example"
+
+
+def test_setup_fills_grok_from_the_doctor_check(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    import grok_bot_build_bridge.doctor as doctor
+    real = doctor.run_doctor
+
+    def wrapped(**kwargs):
+        report = real(**kwargs)
+        if kwargs.get("mode") == "live":
+            report["checks"].append({"id": "wsl_grok", "status": "ok", "grok_path": "/opt/example/bin/grok"})
+        return report
+
+    monkeypatch.setattr(doctor, "run_doctor", wrapped)
+    live = run_setup(live=True)
+    assert live["invoke_plan"]["grok"] == "/opt/example/bin/grok"
+
+
+def test_probe_stays_planned_until_confirm(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    import grok_bot_build_bridge.collab as collab
+    called = {}
+
+    def runner(executable, alias):
+        called["yes"] = executable
+        return {"alias": alias, "model_call": True, "reported_usage_keys": ["provider-model-id"]}
+
+    monkeypatch.setattr(collab, "_PROBE_RUNNER", runner)
+    planned = run_setup(live=True, probe_alias_name="LM-Studio")
+    assert planned["alias_probe"]["model_call"] is False and "yes" not in called
+    assert "--confirm-probe" in planned["alias_probe"]["notice"]
+    done = run_setup(live=True, probe_alias_name="LM-Studio", confirm_probe=True,
+                     probe_executable="/opt/example/bin/grok")
+    assert called["yes"] == "/opt/example/bin/grok"
+    assert done["alias_probe"]["model_call"] is True
+    assert "--confirm-probe" not in done["alias_probe"]["notice"]
+    assert "expect_usage_keys" in done["alias_probe"]["hint"]
+    with pytest.raises(collab.CollabError) as bare:
+        run_setup(confirm_probe=True)
+    assert bare.value.code == "field_invalid"
+
+
+def test_rejected_propose_does_not_spend_a_turn(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    bindir = tmp_path / "bin"
+    bindir.mkdir(mode=0o755)
+    dummy = bindir / "grok"
+    dummy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys\n"
+        "prompt = sys.argv[sys.argv.index('--single') + 1]\n"
+        "base = {'stopReason': 'end_turn', 'num_turns': 1,\n"
+        "        'usage': {'input_tokens': 1, 'output_tokens': 1},\n"
+        "        'modelUsage': {'provider-model-id': {}}, 'sessionId': 'sess-demo-1'}\n"
+        "base['text'] = 'not a proposal' if 'You propose' in prompt else 'Turn 1. No files edited.'\n"
+        "print(json.dumps(base))\n")
+    dummy.chmod(0o755)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Explain add.", "turns_max": 2,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    assert code == 0 and task["turn"] == 1
+    propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+               "instruction": "Change the file."}
+    code, pdry = _run(propose, capsys)
+    code, rejected = _run(dict(propose, execute=True, allow_model_call=True,
+                               confirm_send=pdry["consent_token"]), capsys)
+    assert code == 2 and rejected["error"]["code"] == "proposal_malformed"
+    assert "JSON" in rejected["error"]["message"] and "not accepted" not in rejected["error"]["message"]
+    assert rejected["error"]["turns_used"] == 1 and "turns_max" in rejected["error"]["hint"]
+    code, again = _run(propose, capsys)
+    assert code == 0 and again["consent_token"]
+    code, status = _run({"schema": "gbbb.invoke/v1", "op": "task-status", "task_id": task["task_id"]}, capsys)
+    assert status["turn"] == 1 and status["phase"] == "open"
+
+
+def test_missing_task_directory_hints_a_new_open(monkeypatch, tmp_path, capsys):
+    import shutil
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    dummy, _calls = _dummy(tmp_path)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Explain add.", "turns_max": 2,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    assert code == 0
+    stored = json.loads((tmp_path / "config" / "grok-bot-build-bridge" / "tasks" /
+                         f"{task['task_id']}.json").read_text())
+    shutil.rmtree(stored["session_cwd"])
+    follow = {"schema": "gbbb.invoke/v1", "op": "task-continue", "task_id": task["task_id"],
+              "follow_up": "Continue."}
+    code, err = _run(follow, capsys)
+    assert code == 2 and err["error"]["code"] == "session_cwd_missing"
+    assert err["error"]["hint"] == "Start a new task-open."
+
+
+def test_check_stderr_redacts_the_interpreter_directory(tmp_path):
+    script = tmp_path / "bin" / "python3"
+    script.parent.mkdir()
+    script.write_text("#!/bin/sh\nprintf '%s: No module named pytest\\n' " + repr(str(script)) + " >&2\nexit 1\n")
+    script.chmod(0o755)
+    from grok_bot_build_bridge.collab import CollabError, run_allowlisted_check
+    with pytest.raises(CollabError) as exc:
+        run_allowlisted_check("pytest-quiet", str(tmp_path), str(script))
+    tail = exc.value.extra["stderr_tail"]
+    assert str(script.parent) not in tail
+    assert tail.startswith("python3:")
+
+
+def test_setup_suggests_another_pytest_interpreter(monkeypatch, tmp_path):
+    good = tmp_path / "python3"
+    good.write_text("#!/bin/sh\nexit 0\n")
+    good.chmod(0o755)
+    bad = tmp_path / "bridge-python"
+    bad.write_text("#!/bin/sh\nexit 1\n")
+    bad.chmod(0o755)
+    import grok_bot_build_bridge.collab as collab
+    monkeypatch.setattr(collab, "_PYTEST_CANDIDATES", (str(good),))
+    report = collab._pytest_report(str(bad))
+    assert report["available"] is False and report["reason"] == "pytest not importable"
+    assert report["suggested_python"] == str(good)
+
+
+def test_setup_text_prints_the_suggested_python(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    import grok_bot_build_bridge.collab as collab
+
+    def report(python):
+        return {"probed": True, "available": False, "python": python,
+                "reason": "pytest not importable", "suggested_python": "/usr/bin/python3"}
+
+    monkeypatch.setattr(collab, "_pytest_report", report)
+    from grok_bot_build_bridge.cli import main
+    assert main(["setup", "--live", "--format", "text"]) == 0
+    out = capsys.readouterr().out
+    assert "Suggested task-check python: /usr/bin/python3\nPaste:" in out
+
+
+def test_install_script_refuses_a_nonempty_directory(tmp_path):
+    from pathlib import Path
+    import subprocess
+    occupied = tmp_path / "occupied"
+    occupied.mkdir()
+    (occupied / "keep.txt").write_text("x")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "install-wsl.sh"
+    text = script.read_text()
+    assert "$HOME/.local/share/grok-bot-build-bridge/venv" in text
+    assert 'venv "$HOME/.venv"' not in text
+    proc = subprocess.run(["sh", str(script), str(tmp_path / "missing.whl"), str(occupied)],
+                          capture_output=True, text=True)
+    assert proc.returncode != 0 and "not a venv" in proc.stderr
+    assert (occupied / "keep.txt").read_text() == "x"
+
+
+def test_ci_publishes_the_package_job_wheel():
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml").read_text()
+    release = text.split("  release:", 1)[1]
+    assert "actions/download-artifact@v4" in release
+    assert "name: grok-bot-build-bridge-wheel" in text
+    assert "python -m build" not in release
+    assert "sha256sum -c" in release
+
+
+def test_chatter_rejection_starts_a_fresh_session(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    bindir = tmp_path / "bin"
+    bindir.mkdir(mode=0o755)
+    log = tmp_path / "calls.jsonl"
+    proposal = json.dumps({
+        "schema": "gbbb.file_replacements/v1",
+        "files": [{"path": "calc.py", "content": "def add(a, b):\n    return a + b\n"}],
+    })
+    dummy = bindir / "grok"
+    dummy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys\n"
+        f"log = {str(log)!r}\n"
+        f"proposal = {proposal!r}\n"
+        "cwd = sys.argv[sys.argv.index('--cwd') + 1]\n"
+        "resume = '--resume' in sys.argv\n"
+        "open(log, 'a').write(json.dumps({'cwd': cwd, 'resume': resume}) + '\\n')\n"
+        "prompt = sys.argv[sys.argv.index('--single') + 1]\n"
+        "base = {'stopReason': 'end_turn', 'num_turns': 1,\n"
+        "        'usage': {'input_tokens': 1, 'output_tokens': 1},\n"
+        "        'modelUsage': {'provider-model-id': {}}, 'sessionId': 'sess-demo-1'}\n"
+        "if 'You propose' in prompt and resume:\n"
+        "    base['text'] = '```\\nnot a proposal\\n```'\n"
+        "elif 'You propose' in prompt:\n"
+        "    base['text'] = proposal\n"
+        "    base['sessionId'] = 'sess-fresh'\n"
+        "else:\n"
+        "    base['text'] = 'Turn 1. No files edited.'\n"
+        "print(json.dumps(base))\n")
+    dummy.chmod(0o755)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Explain add.", "turns_max": 3,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    assert code == 0
+    task_file = tmp_path / "config" / "grok-bot-build-bridge" / "tasks" / f"{task['task_id']}.json"
+    original_cwd = json.loads(task_file.read_text())["session_cwd"]
+    propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+               "instruction": "Change the file."}
+    code, pdry = _run(propose, capsys)
+    code, rejected = _run(dict(propose, execute=True, allow_model_call=True,
+                               confirm_send=pdry["consent_token"]), capsys)
+    assert rejected["error"]["code"] == "proposal_chatter"
+    assert "fresh Grok session" in rejected["error"]["hint"]
+    assert rejected["error"]["turns_used"] == 1
+    stored = json.loads(task_file.read_text())
+    assert stored["task_id"] == task["task_id"] and stored["session_id"] is None
+    assert stored["session_cwd"] != original_cwd and os.path.isdir(stored["session_cwd"])
+    assert not os.path.exists(original_cwd)
+    code, pdry = _run(propose, capsys)
+    code, accepted = _run(dict(propose, execute=True, allow_model_call=True,
+                               confirm_send=pdry["consent_token"], save_proposal=True), capsys)
+    assert code == 0 and accepted["proposal_saved"] is True and accepted["turn"] == 2, accepted
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    propose_rows = rows[1:]
+    assert propose_rows[0]["resume"] is True and propose_rows[0]["cwd"] == original_cwd
+    assert propose_rows[1]["resume"] is False and propose_rows[1]["cwd"] == stored["session_cwd"]
+    assert json.loads(task_file.read_text())["session_id"] == "sess-fresh"
+
+
+def test_version_flag():
+    from grok_bot_build_bridge import cli
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--version"])
+    assert exc.value.code == 0

@@ -3,6 +3,7 @@ name: ci
 on:
   push:
     branches: [main, "feat/**"]
+    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -29,6 +30,9 @@ jobs:
         run: python -m pytest -q
 
   package:
+    permissions:
+      contents: read
+      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -64,3 +68,53 @@ jobs:
         shell: bash
         run: |
           python -m pytest -q tests/test_packaging.py -k "e2e_dummy or snapshot_pipe_smoke or isolated_venv or wheel_excludes or packaged_resources or draft_plugin or sha256 or wheel_name"
+      - name: Write wheel sha256
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, pathlib
+          wheels = sorted(pathlib.Path("dist").glob("grok_bot_build_bridge-*-py3-none-any.whl"))
+          if len(wheels) != 1:
+              raise SystemExit("expected one wheel")
+          wheel = wheels[0]
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          pathlib.Path(str(wheel) + ".sha256").write_text(
+              f"{digest}  {wheel.name}\n", encoding="utf-8")
+          PY
+      - name: Upload wheel and sha256
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: grok-bot-build-bridge-wheel
+          path: |
+            dist/grok_bot_build_bridge-*-py3-none-any.whl
+            dist/grok_bot_build_bridge-*-py3-none-any.whl.sha256
+          if-no-files-found: error
+
+  release:
+    needs: [test, package]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download the package-job wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: grok-bot-build-bridge-wheel
+          path: dist
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          cd dist
+          sum=$(echo grok_bot_build_bridge-*-py3-none-any.whl.sha256)
+          sha256sum -c "$sum"
+          wheel=${sum%.sha256}
+          gh release create "${GITHUB_REF_NAME}" "$wheel" "$sum" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "Wheel and SHA256 for ${GITHUB_REF_NAME}. These are the package-job bytes, not a second build. Install steps are in docs/SETUP.md. This release does not change Grok configuration."
