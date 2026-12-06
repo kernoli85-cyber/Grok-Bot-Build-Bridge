@@ -100,8 +100,9 @@ def make_private_cwd() -> str:
 def build_local_plan(*, grok_path: str, cwd: str, prompt: str, model, max_turns: int,
                      timeout_sec: float, native_structured: tuple[str, str] | None = None,
                      resume_session: str | None = None) -> LocalPlan:
-    if not _ASK_DIR.match(cwd):
-        raise RunnerError("cwd_invalid", "cwd must be a fresh /tmp/gbbb-ask-<hex16> dir")
+    from ..state.paths import is_task_cwd
+    if not (_ASK_DIR.match(cwd) or is_task_cwd(cwd)):
+        raise RunnerError("cwd_invalid", "cwd must be a fresh /tmp/gbbb-ask-<hex16> dir or this user's task directory")
     try:
         wsl = build_wsl_grok_ask_plan(task_id="local", distro="Ubuntu", user="localuser",
                                       grok_path=grok_path, cwd=cwd, prompt=prompt,

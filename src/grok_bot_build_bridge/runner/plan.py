@@ -531,8 +531,9 @@ def build_wsl_grok_ask_plan(
     cwd /tmp/gbbb-ask-<random>. Generic answers: no fixed expected text.
     """
     c = (cwd or "").strip()
-    if not _ASK_CWD.match(c):
-        raise PlanError("ask_cwd_invalid", "ask cwd must be a fresh /tmp/gbbb-ask-<random> dir")
+    from ..state.paths import is_task_cwd
+    if not (_ASK_CWD.match(c) or is_task_cwd(c)):
+        raise PlanError("ask_cwd_invalid", "ask cwd must be a fresh /tmp/gbbb-ask-<random> dir or this user's task directory")
     if isinstance(max_turns, bool) or not isinstance(max_turns, int) or not 1 <= max_turns <= ASK_MAX_TURNS_LIMIT:
         raise PlanError("max_turns_invalid", f"max_turns must be an int 1..{ASK_MAX_TURNS_LIMIT}")
     t = float(timeout_sec)

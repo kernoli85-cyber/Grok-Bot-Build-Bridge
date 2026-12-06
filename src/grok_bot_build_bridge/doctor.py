@@ -106,7 +106,8 @@ def run_doctor(*, mode: str = "fixture", state_db: str | None = None,
     settings_path = default_settings_path()
     if settings_path.is_file() and not settings_path.is_symlink():
         aliases = "present"
-    plan = invoke_plan(live=(mode == "live"))
+    gpath = next((c.get("grok_path") for c in checks if c["id"] == "wsl_grok" and c.get("grok_path")), None)
+    plan = invoke_plan(live=(mode == "live"), grok=gpath if mode == "live" else None)
     checks.append(_check(
         "invoke_transport", "ok", plan["note"], invoke_plan=plan))
     checks.append(_check(

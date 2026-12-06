@@ -1,8 +1,8 @@
-# Task collaboration (0.37.0)
+# Task collaboration (0.38.0)
 
-`invoke` can carry a short coding task across more than one call. Each call is one JSON object on stdin and one JSON object on stdout. A long task is `task-open`, then `task-status` / `task-continue` / `task-propose` / `task-apply` / `task-check`. Nothing here opens a port or edits Grok's configuration.
+`invoke` can carry a short coding task across more than one call. Each call is one JSON object on stdin and one JSON object on stdout. A long task is `task-open`, then `task-status` / `task-continue` / `task-propose` / `task-apply` / `task-check`. Nothing here opens a port or edits Grok's configuration. Install and the setup report are in `docs/SETUP.md`.
 
-The Bot's handle is `task_id`. If Grok's JSON result includes a session id, the bridge stores it in a private task file and does not return it. Each task keeps one private `0700` directory for every model turn, because resume fails after that directory is removed. `task-close`, and a task older than 24 hours, deletes that directory and drops the session id. `--resume` is added only when a session id was captured. Selected files are packed again on every turn. The grok path is stored as given. Its realpath is pinned in the consent binding, so a symlink whose name is `grok` can point at a versioned binary.
+The Bot's handle is `task_id`. If Grok's JSON result includes a session id, the bridge stores it in a private task file and does not return it. Each task keeps one private `0700` directory for every model turn, under `$XDG_STATE_HOME/grok-bot-build-bridge/task-cwd/<16 hex>` or `~/.local/state/grok-bot-build-bridge/task-cwd/<16 hex>`. It is not under `/tmp`, so a reboot does not delete it. `task-close`, and a task older than 24 hours, deletes that directory and drops the session id. If the directory is already gone, the error is `session_cwd_missing` and the hint is to start a new `task-open`. `--resume` is added only when a session id was captured. Selected files are packed again on every turn. The grok path is stored as given. Its realpath is pinned in the consent binding, so a symlink whose name is `grok` can point at a versioned binary.
 
 Every model call is dry-run first. The execute call repeats the envelope with `execute`, `allow_model_call`, and `confirm_send`. `max_turns` stays 1. Tools stay denied. A task does not write the workspace.
 
@@ -10,7 +10,7 @@ Every model call is dry-run first. The execute call repeats the envelope with `e
 
 Required: `executable`, `model` (`custom_local`), `source`, `files` (1..4), `goal`. Optional: `turns_max` (1..4, default 4), `timeout_sec` (default 180, rejected above the model ceiling), `show_report` (execute only).
 
-Dry-run returns `consent_token`, `context` (per-file byte counts and the prompt budget), and does not create a task. `show_report` on a dry-run is `field_invalid`. Execute requires `allow_model_call` and `confirm_send`. It returns `gbbb.task_report/v1` with `task_id`, `turn`, `has_session`, `phase`, and `report` only when `show_report` is true. An identity mismatch includes `reported_usage_keys`.
+Dry-run returns `consent_token`, `context` (per-file byte counts and the prompt budget), and does not create a task. `show_report` on a dry-run is `field_invalid`. Execute requires `allow_model_call` and `confirm_send`. It returns `gbbb.task_report/v1` with `task_id`, `turn`, `has_session`, `phase`, and `report` only when `show_report` is true. An identity mismatch is the error code `model_identity_mismatch` (not only `execution_needs_review`). It includes `reported_usage_keys` and a hint to copy those names into `expect_usage_keys`. Seeing the key costs this one model call. A timeout is the error code `timeout`, with a hint to raise `timeout_sec` on the next dry-run.
 
 ## `task-status`
 
@@ -26,15 +26,19 @@ Required: `task_id`, `instruction`. Optional: `files` (a subset of the task file
 
 ## `task-apply`
 
-Required: `task_id`. A saved proposal is required. No model call. Preview (no `confirm_apply`) returns `apply_token`, `source_writes: false`. The write repeats the preview, including the same `show_diff`, with `confirm_apply`. A different `show_diff` is `confirm_flag_mismatch`. Files are checked before the first rename. The set is not atomic: if a later file fails, earlier files may already be replaced, `partial` is true, and there is no rollback. `files_written` lists the relative paths that were replaced.
+Required: `task_id`. A saved proposal is required. No model call. Preview (no `confirm_apply`) returns `apply_token`, `source_writes: false`. `show_diff` is part of that preview, so the preview may set it. The write repeats the preview, including the same `show_diff`, with `confirm_apply`. A different `show_diff` is `confirm_flag_mismatch`. This is not a model-execute display flag. Files are checked before the first rename. The set is not atomic: if a later file fails, earlier files may already be replaced, `partial` is true, and there is no rollback. `files_written` lists the relative paths that were replaced.
 
 ## `task-check`
 
-Required: `task_id`, `check`. The only catalog id is `pytest-quiet`. Execute runs `<python> -m pytest -q --tb=line -p no:cacheprovider` with a minimal environment, not the inherited `PATH`. `python` defaults to this interpreter. An optional absolute `python` path overrides it. Dry-run returns the argument shape and a consent token, without this machine's interpreter path. A missing interpreter is `check_unavailable`. A timeout is `check_timeout`. Neither includes a traceback. A check is not a model command. It can still write tool caches. Any other check id is `check_refused`.
+Required: `task_id`, `check`. The only catalog id is `pytest-quiet`. Execute first runs `python -m pytest --version`. If that fails, the result is `check_unavailable` with reason `pytest not importable` and a bounded stderr tail. The test command is not started. `python` defaults to the interpreter running the bridge, which often cannot import pytest. Set `python` to an absolute interpreter that can, including a system interpreter with pytest in the user site. `setup --live` reports whether the interpreter it used can. The test command is `<python> -m pytest -q --tb=line -p no:cacheprovider` with a minimal `PATH` (`/usr/bin:/bin`). User-site packages stay visible. Dry-run returns the argument shape and a consent token, without this machine's interpreter path. A missing interpreter is `check_unavailable`. A timeout is `check_timeout`. Neither includes a traceback. A check is not a model command. It can still write tool caches. Any other check id is `check_refused`.
 
 ## `task-close`
 
 Required: `task_id`. Removes the private working directory and the task file, including the stored session id. No model call.
+
+## Display flags
+
+On task ops, `show_report`, `show_proposal`, `save_proposal`, and `return_replacement` require `execute`. A dry-run that sets one is `field_invalid`, and the consent token does not bind them, so the execute call can add them. `show_diff` on `task-apply` is the preview itself and is described above. The one-shot `propose` op in `docs/INVOKE.md` is different: its token binds `show_proposal`, so that dry-run may include the flag and the execute call must repeat it.
 
 ## Limits
 
@@ -42,3 +46,4 @@ Required: `task_id`. Removes the private working directory and the task file, in
 - A missing session id does not become a silent new conversation.
 - Same-user races around rename remain.
 - Windows invoke is refused. Setup does not install Grok and does not write `~/.grok`.
+- There is no cheaper way to learn `modelUsage` key names than one model call (`--probe-alias` plus `--confirm-probe`, or the call that returned `model_identity_mismatch`).

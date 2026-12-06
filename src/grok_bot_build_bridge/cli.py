@@ -311,7 +311,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
     try:
         rep = run_setup(live=bool(args.live), save=bool(args.save), desired=args.desired,
                         default_backend=args.default_backend, overwrite=bool(args.overwrite),
-                        probe_alias_name=args.probe_alias, probe_executable=args.executable)
+                        probe_alias_name=args.probe_alias, probe_executable=args.executable,
+                        confirm_probe=bool(args.confirm_probe))
     except CollabError as exc:
         if args.format == "text":
             sys.stdout.write(f"Error ({exc.code}): {exc.message}\n")
@@ -320,11 +321,19 @@ def cmd_setup(args: argparse.Namespace) -> int:
             sys.stdout.write("\n")
         return 2
     if args.format == "text":
+        plan = rep["invoke_plan"]
+        pasted = " ".join(plan["argv"])
+        py = rep.get("pytest") or {}
         sys.stdout.write(
-            f"Setup ({rep['mode']}) on {rep['runtime_location']}. "
-            f"Grok config: {rep['grok_config']}. "
-            f"Aliases declared: {len(rep['model_aliases'])} (not verified). "
-            f"Saved: {rep['saved']}.\n{rep['invoke_transport']}\n")
+            f"Setup ({rep['mode']}) on {rep['runtime_location']}.\n"
+            f"Grok config: {rep['grok_config']}.\n"
+            f"Grok binary: {plan.get('grok')}\n"
+            f"Pytest: {py.get('reason') or ('available' if py.get('available') else 'not probed')}"
+            f" via {py.get('python') or 'n/a'}\n"
+            f"Aliases declared: {len(rep['model_aliases'])} (not verified).\n"
+            f"Saved: {rep['saved']}.\n"
+            f"{plan['note']}\n"
+            f"Paste:\n{pasted}\n")
     else:
         json.dump(rep, sys.stdout, indent=2)
         sys.stdout.write("\n")
@@ -1457,7 +1466,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--desired", choices=["native", "wsl", "both"])
     p_setup.add_argument("--default-backend", choices=["native", "wsl"])
     p_setup.add_argument("--overwrite", action="store_true")
-    p_setup.add_argument("--probe-alias", default=None, help="Opt-in: one model call that reports usage-key names")
+    p_setup.add_argument("--probe-alias", default=None, help="Plan an alias probe. Add --confirm-probe to run one model call")
+    p_setup.add_argument("--confirm-probe", action="store_true", help="Run the alias probe planned by --probe-alias")
     p_setup.add_argument("--executable", default=None, help="Absolute grok path for --probe-alias")
     p_setup.add_argument("--format", choices=["json", "text"], default="json")
     p_setup.set_defaults(func=cmd_setup)

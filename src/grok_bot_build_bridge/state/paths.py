@@ -17,6 +17,30 @@ def user_data_root() -> Path:
     return Path.home() / ".local" / "share" / "grok-bot-build-bridge"
 
 
+def user_state_root() -> Path:
+    """Per-user state. Not Grok's config. POSIX mode 0700 is applied by callers."""
+    if os.environ.get("XDG_STATE_HOME"):
+        return Path(os.environ["XDG_STATE_HOME"]) / "grok-bot-build-bridge"
+    if os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"]) / "grok-bot-build-bridge" / "state"
+    return Path.home() / ".local" / "state" / "grok-bot-build-bridge"
+
+
+def task_cwd_root() -> Path:
+    return user_state_root() / "task-cwd"
+
+
+def is_task_cwd(path: str) -> bool:
+    """True only for this user's task-cwd/<16 hex> directory. Does not follow links."""
+    import re
+    if not isinstance(path, str) or "\x00" in path or os.path.islink(path):
+        return False
+    name = os.path.basename(path)
+    if not re.fullmatch(r"[a-f0-9]{16}", name):
+        return False
+    return os.path.abspath(path) == os.path.abspath(task_cwd_root() / name)
+
+
 def user_config_root() -> Path:
     # Config (secrets) separate from state DB data dir.
     if os.environ.get("LOCALAPPDATA"):
