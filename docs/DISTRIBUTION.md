@@ -2,18 +2,9 @@
 
 ## Manual companion install (Python) — supported now
 
-On the operator machine (typically Windows), in an **isolated venv**:
+Install inside WSL. The download URL and the venv path are in `docs/SETUP.md`. The venv is `$HOME/.local/share/grok-bot-build-bridge/venv`.
 
-```bash
-python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-python -m pip install --upgrade pip
-python -m pip install path/to/grok_bot_build_bridge-*-py3-none-any.whl
-grok-bot-build-bridge version
-grok-bot-build-bridge onboard --desired unset
-```
-
-- Build artifacts are produced in CI (`python -m build`) but **not** published to PyPI in this PR.
+- Build artifacts are produced in CI (`python -m build`). The Linux package job uploads the wheel and a `.sha256` file as the artifact `grok-bot-build-bridge-wheel`. A `v*` tag runs a release job that attaches those two files to a GitHub Release. They are **not** published to PyPI.
 - Preferences (`preferences.json`) and webhook config live under the user config root; uninstalling the wheel does not delete them.
 - Tests use `bridge-dummy` only; real grok requires discovered executable + explicit `--execute`.
 

@@ -324,15 +324,24 @@ def cmd_setup(args: argparse.Namespace) -> int:
         plan = rep["invoke_plan"]
         pasted = " ".join(plan["argv"])
         py = rep.get("pytest") or {}
+        if not py.get("probed"):
+            pytest_line = "Pytest: not probed"
+        elif py.get("available"):
+            pytest_line = f"Pytest: available via {py.get('python')}"
+        else:
+            pytest_line = f"Pytest: {py.get('reason')} via {py.get('python')}"
+        suggested = ""
+        if py.get("suggested_python"):
+            suggested = f"Suggested task-check python: {py['suggested_python']}\n"
         sys.stdout.write(
             f"Setup ({rep['mode']}) on {rep['runtime_location']}.\n"
             f"Grok config: {rep['grok_config']}.\n"
             f"Grok binary: {plan.get('grok')}\n"
-            f"Pytest: {py.get('reason') or ('available' if py.get('available') else 'not probed')}"
-            f" via {py.get('python') or 'n/a'}\n"
+            f"{pytest_line}\n"
             f"Aliases declared: {len(rep['model_aliases'])} (not verified).\n"
             f"Saved: {rep['saved']}.\n"
             f"{plan['note']}\n"
+            f"{suggested}"
             f"Paste:\n{pasted}\n")
     else:
         json.dump(rep, sys.stdout, indent=2)

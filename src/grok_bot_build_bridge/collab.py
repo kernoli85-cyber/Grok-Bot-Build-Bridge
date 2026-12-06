@@ -257,18 +257,21 @@ def _remove_cwd(path: Any) -> None:
         pass
 
 
+def _cwd_missing(message: str, **extra: Any) -> None:
+    raise CollabError("session_cwd_missing", message, hint="Start a new task-open.", **extra)
+
+
 def _task_cwd(doc: dict) -> str:
     path = doc.get("session_cwd")
     if not _cwd_owned(path):
-        raise CollabError("session_cwd_missing",
-                          "The task directory is gone. Start a new task-open.")
+        _cwd_missing("The task directory is gone.")
     try:
         st = os.lstat(path)
     except OSError:
-        raise CollabError("session_cwd_missing", "the task working directory is gone") from None
+        _cwd_missing("The task directory is gone.")
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() \
             or stat.S_IMODE(st.st_mode) != 0o700:
-        raise CollabError("session_cwd_missing", "the task working directory is not usable")
+        _cwd_missing("The task directory is not usable.")
     return path
 
 
@@ -321,11 +324,7 @@ def _fail_result(res: dict) -> None:
     if res.get("reported_usage_keys"):
         extra["reported_usage_keys"] = res["reported_usage_keys"]
     if cause == "session_cwd_missing":
-        raise CollabError(
-            "session_cwd_missing",
-            "The task directory is gone. Start a new task-open.",
-            hint="A reboot used to delete /tmp task directories. New tasks keep theirs in the user state directory.",
-            **extra)
+        _cwd_missing("The task directory is gone.", **extra)
     if cause == "model_identity_mismatch":
         raise CollabError(
             "model_identity_mismatch",
@@ -497,7 +496,7 @@ def task_continue(obj: dict) -> tuple[dict, int]:
     doc["turns_used"] += 1
     if session:
         doc["session_id"] = session
-    if doc.get("phase") != "applied":
+    if doc.get("phase") not in {"applied", "proposal_ready"}:
         doc["phase"] = "open"
     doc["report"] = report or doc.get("report") or ""
     _write_task(doc)
@@ -557,13 +556,15 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     res, _session, raw, _shown, _cwd = _run_model(
         doc["executable"], packed.prompt, choice, resume=doc.get("session_id"), show=False,
         timeout_sec=timeout_sec, cwd=doc.get("session_cwd"), keep_cwd=True)
-    doc["turns_used"] += 1
     from .proposal import ProposalError, parse_proposal
     try:
         proposed = parse_proposal(raw, files, fmt=fmt, nonce="")
     except ProposalError as exc:
-        _write_task(doc)
-        raise CollabError(exc.code, "the proposal was not accepted") from None
+        raise CollabError(
+            exc.code, exc.message,
+            hint="This rejected proposal did not count toward turns_max. You can task-propose again.",
+            turns_used=doc["turns_used"], turns_max=doc["turns_max"]) from None
+    doc["turns_used"] += 1
     ptoken = proposal_token(key, files, bases, proposed, fmt=fmt)
     saved = None
     if save:
@@ -633,6 +634,22 @@ def _python_path(value: Any) -> str:
     return value
 
 
+def _redact_interpreter(text: str, python: str) -> str:
+    """Drop the absolute interpreter path. Keep its basename."""
+    paths = [python]
+    try:
+        real = os.path.realpath(python)
+    except OSError:
+        real = python
+    if real not in paths:
+        paths.append(real)
+    out = text
+    for path in sorted(paths, key=len, reverse=True):
+        if path:
+            out = out.replace(path, os.path.basename(path) or "python")
+    return out
+
+
 def run_allowlisted_check(check_id: str, cwd: str, python: str) -> dict[str, Any]:
     if check_id != "pytest-quiet":
         raise CollabError("check_refused", "check must be one of the fixed catalog ids")
@@ -650,7 +667,7 @@ def run_allowlisted_check(check_id: str, cwd: str, python: str) -> dict[str, Any
     except OSError:
         raise CollabError("check_unavailable", "the check could not be started") from None
     if pre.returncode != 0:
-        tail, _cut = sanitize_display_text((pre.stderr or pre.stdout or "")[-500:])
+        tail, _cut = sanitize_display_text(_redact_interpreter((pre.stderr or pre.stdout or "")[-500:], python))
         raise CollabError("check_unavailable", "pytest not importable", stderr_tail=tail)
     try:
         proc = subprocess.run(argv, cwd=cwd, env=env, shell=False, capture_output=True,
@@ -660,7 +677,7 @@ def run_allowlisted_check(check_id: str, cwd: str, python: str) -> dict[str, Any
     except OSError:
         raise CollabError("check_unavailable", "the check could not be started") from None
     out, cut = sanitize_display_text(proc.stdout or "")
-    err, _err_cut = sanitize_display_text((proc.stderr or "")[-500:])
+    err, _err_cut = sanitize_display_text(_redact_interpreter((proc.stderr or "")[-500:], python))
     return {"exit_code": proc.returncode, "stdout": out[:REPORT_MAX],
             "stdout_cut": cut or len(proc.stdout or "") > REPORT_MAX, "stderr_tail": err}
 
@@ -691,7 +708,8 @@ def task_check(obj: dict) -> tuple[dict, int]:
     fd, _idents = _open_chain(_source_parts(doc["source"]), os.geteuid())
     os.close(fd)
     result = run_allowlisted_check(check_id, doc["source"], python)
-    doc["phase"] = "checked"
+    if doc.get("phase") not in {"applied", "proposal_ready"}:
+        doc["phase"] = "checked"
     _write_task(doc)
     body = _public(doc, report=False)
     body.update(mode="execute", model_call=False, op="task-check", check=result)
@@ -790,16 +808,38 @@ def probe_alias(executable: str, alias: str) -> dict[str, Any]:
             "reported_usage_keys": list(res.get("reported_usage_keys") or [])}
 
 
-def _pytest_report(python: str) -> dict[str, Any]:
+_PYTEST_CANDIDATES = ("/usr/bin/python3", "/usr/bin/python")
+
+
+def _pytest_imports(python: str) -> bool:
+    if not python or not os.path.isfile(python) or not os.access(python, os.X_OK):
+        return False
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+    if os.environ.get("HOME"):
+        env["HOME"] = os.environ["HOME"]
     try:
         pre = subprocess.run([python, "-m", "pytest", "--version"], shell=False, capture_output=True,
-                             text=True, timeout=30, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
-                                                         **({"HOME": os.environ["HOME"]} if os.environ.get("HOME") else {})})
+                             text=True, timeout=30, env=env)
     except (OSError, subprocess.TimeoutExpired):
-        return {"probed": True, "available": False, "python": python, "reason": "pytest not importable"}
-    ok = pre.returncode == 0
-    return {"probed": True, "available": ok, "python": python,
-            "reason": None if ok else "pytest not importable"}
+        return False
+    return pre.returncode == 0
+
+
+def _pytest_report(python: str) -> dict[str, Any]:
+    available = _pytest_imports(python)
+    report: dict[str, Any] = {
+        "probed": True, "available": available, "python": python,
+        "reason": None if available else "pytest not importable",
+    }
+    suggested = python if available else None
+    if suggested is None:
+        for cand in _PYTEST_CANDIDATES:
+            if cand != python and _pytest_imports(cand):
+                suggested = cand
+                break
+    if suggested:
+        report["suggested_python"] = suggested
+    return report
 
 
 def run_setup(*, live: bool = False, save: bool = False, desired: str | None = None,
@@ -807,6 +847,8 @@ def run_setup(*, live: bool = False, save: bool = False, desired: str | None = N
               probe_alias_name: str | None = None, probe_executable: str | None = None,
               confirm_probe: bool = False) -> dict[str, Any]:
     """Guided report. Writes only the bridge preferences file, and only with save."""
+    if confirm_probe and not probe_alias_name:
+        raise CollabError("field_invalid", "--confirm-probe requires --probe-alias")
     from .doctor import run_doctor
     from .mcp_facade.scope import runtime_location
     from .model_select import default_settings_path, load_settings
@@ -846,16 +888,20 @@ def run_setup(*, live: bool = False, save: bool = False, desired: str | None = N
     if probe_alias_name:
         if not live:
             raise CollabError("probe_requires_live", "an alias probe requires a live setup")
-        notice = ("This probe runs one model call and returns usage-key names only. "
-                  "Repeat the command with --confirm-probe to run it. It does not edit Grok configuration.")
         if not confirm_probe:
-            body["alias_probe"] = {"model_call": False, "status": "planned", "alias": probe_alias_name,
-                                   "notice": notice}
+            body["alias_probe"] = {
+                "model_call": False, "status": "planned", "alias": probe_alias_name,
+                "notice": ("This probe runs one model call and returns usage-key names only. "
+                           "Repeat the command with --confirm-probe to run it. "
+                           "It does not edit Grok configuration."),
+            }
         else:
             if not probe_executable:
                 raise CollabError("field_invalid", "an alias probe requires the grok executable path")
             body["alias_probe"] = probe_alias(probe_executable, probe_alias_name)
-            body["alias_probe"]["notice"] = notice
+            body["alias_probe"]["notice"] = (
+                "This probe ran one model call and returned usage-key names only. "
+                "It does not edit Grok configuration.")
             body["alias_probe"]["hint"] = "Put reported_usage_keys into the model's expect_usage_keys."
     if not save:
         return body

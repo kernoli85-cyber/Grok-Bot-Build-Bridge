@@ -184,6 +184,8 @@ def test_task_round_trip_and_setup(monkeypatch, tmp_path, capsys):
     sent = dict(check, execute=True, confirm_send=cdry["consent_token"])
     code, checked = _run(sent, capsys)
     assert code == 0 and checked["check"]["stdout"] == "1 passed"
+    code, status = _run({"schema": "gbbb.invoke/v1", "op": "task-status", "task_id": task["task_id"]}, capsys)
+    assert code == 0 and status["phase"] == "applied"
     code, closed = _run({"schema": "gbbb.invoke/v1", "op": "task-close", "task_id": task["task_id"]}, capsys)
     assert code == 0 and not os.path.exists(session_cwd) and not task_file.exists()
     home = tmp_path / "home"
@@ -288,12 +290,141 @@ def test_probe_stays_planned_until_confirm(monkeypatch, tmp_path):
     monkeypatch.setattr(collab, "_PROBE_RUNNER", runner)
     planned = run_setup(live=True, probe_alias_name="LM-Studio")
     assert planned["alias_probe"]["model_call"] is False and "yes" not in called
-    assert "model call" in planned["alias_probe"]["notice"]
+    assert "--confirm-probe" in planned["alias_probe"]["notice"]
     done = run_setup(live=True, probe_alias_name="LM-Studio", confirm_probe=True,
                      probe_executable="/opt/example/bin/grok")
     assert called["yes"] == "/opt/example/bin/grok"
     assert done["alias_probe"]["model_call"] is True
+    assert "--confirm-probe" not in done["alias_probe"]["notice"]
     assert "expect_usage_keys" in done["alias_probe"]["hint"]
+    with pytest.raises(collab.CollabError) as bare:
+        run_setup(confirm_probe=True)
+    assert bare.value.code == "field_invalid"
+
+
+def test_rejected_propose_does_not_spend_a_turn(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    bindir = tmp_path / "bin"
+    bindir.mkdir(mode=0o755)
+    dummy = bindir / "grok"
+    dummy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys\n"
+        "prompt = sys.argv[sys.argv.index('--single') + 1]\n"
+        "base = {'stopReason': 'end_turn', 'num_turns': 1,\n"
+        "        'usage': {'input_tokens': 1, 'output_tokens': 1},\n"
+        "        'modelUsage': {'provider-model-id': {}}, 'sessionId': 'sess-demo-1'}\n"
+        "base['text'] = 'not a proposal' if 'You propose' in prompt else 'Turn 1. No files edited.'\n"
+        "print(json.dumps(base))\n")
+    dummy.chmod(0o755)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Explain add.", "turns_max": 2,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    assert code == 0 and task["turn"] == 1
+    propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+               "instruction": "Change the file."}
+    code, pdry = _run(propose, capsys)
+    code, rejected = _run(dict(propose, execute=True, allow_model_call=True,
+                               confirm_send=pdry["consent_token"]), capsys)
+    assert code == 2 and rejected["error"]["code"] == "proposal_malformed"
+    assert "JSON" in rejected["error"]["message"] and "not accepted" not in rejected["error"]["message"]
+    assert rejected["error"]["turns_used"] == 1 and "turns_max" in rejected["error"]["hint"]
+    code, again = _run(propose, capsys)
+    assert code == 0 and again["consent_token"]
+    code, status = _run({"schema": "gbbb.invoke/v1", "op": "task-status", "task_id": task["task_id"]}, capsys)
+    assert status["turn"] == 1 and status["phase"] == "open"
+
+
+def test_missing_task_directory_hints_a_new_open(monkeypatch, tmp_path, capsys):
+    import shutil
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    dummy, _calls = _dummy(tmp_path)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Explain add.", "turns_max": 2,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    assert code == 0
+    stored = json.loads((tmp_path / "config" / "grok-bot-build-bridge" / "tasks" /
+                         f"{task['task_id']}.json").read_text())
+    shutil.rmtree(stored["session_cwd"])
+    follow = {"schema": "gbbb.invoke/v1", "op": "task-continue", "task_id": task["task_id"],
+              "follow_up": "Continue."}
+    code, err = _run(follow, capsys)
+    assert code == 2 and err["error"]["code"] == "session_cwd_missing"
+    assert err["error"]["hint"] == "Start a new task-open."
+
+
+def test_check_stderr_redacts_the_interpreter_directory(tmp_path):
+    script = tmp_path / "bin" / "python3"
+    script.parent.mkdir()
+    script.write_text("#!/bin/sh\nprintf '%s: No module named pytest\\n' " + repr(str(script)) + " >&2\nexit 1\n")
+    script.chmod(0o755)
+    from grok_bot_build_bridge.collab import CollabError, run_allowlisted_check
+    with pytest.raises(CollabError) as exc:
+        run_allowlisted_check("pytest-quiet", str(tmp_path), str(script))
+    tail = exc.value.extra["stderr_tail"]
+    assert str(script.parent) not in tail
+    assert tail.startswith("python3:")
+
+
+def test_setup_suggests_another_pytest_interpreter(monkeypatch, tmp_path):
+    good = tmp_path / "python3"
+    good.write_text("#!/bin/sh\nexit 0\n")
+    good.chmod(0o755)
+    bad = tmp_path / "bridge-python"
+    bad.write_text("#!/bin/sh\nexit 1\n")
+    bad.chmod(0o755)
+    import grok_bot_build_bridge.collab as collab
+    monkeypatch.setattr(collab, "_PYTEST_CANDIDATES", (str(good),))
+    report = collab._pytest_report(str(bad))
+    assert report["available"] is False and report["reason"] == "pytest not importable"
+    assert report["suggested_python"] == str(good)
+
+
+def test_setup_text_prints_the_suggested_python(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    import grok_bot_build_bridge.collab as collab
+
+    def report(python):
+        return {"probed": True, "available": False, "python": python,
+                "reason": "pytest not importable", "suggested_python": "/usr/bin/python3"}
+
+    monkeypatch.setattr(collab, "_pytest_report", report)
+    from grok_bot_build_bridge.cli import main
+    assert main(["setup", "--live", "--format", "text"]) == 0
+    out = capsys.readouterr().out
+    assert "Suggested task-check python: /usr/bin/python3\nPaste:" in out
+
+
+def test_install_script_refuses_a_nonempty_directory(tmp_path):
+    from pathlib import Path
+    import subprocess
+    occupied = tmp_path / "occupied"
+    occupied.mkdir()
+    (occupied / "keep.txt").write_text("x")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "install-wsl.sh"
+    text = script.read_text()
+    assert "$HOME/.local/share/grok-bot-build-bridge/venv" in text
+    assert 'venv "$HOME/.venv"' not in text
+    proc = subprocess.run(["sh", str(script), str(tmp_path / "missing.whl"), str(occupied)],
+                          capture_output=True, text=True)
+    assert proc.returncode != 0 and "not a venv" in proc.stderr
+    assert (occupied / "keep.txt").read_text() == "x"
+
+
+def test_ci_publishes_the_wheel_for_download():
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml").read_text()
+    assert "name: grok-bot-build-bridge-wheel" in text
+    assert "gh release create" in text
+    assert ".whl.sha256" in text
 
 
 def test_version_flag():

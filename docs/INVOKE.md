@@ -9,19 +9,19 @@ Windows does not install the package, does not change `PATH`, and does not start
 In the distro, as the non-root user who will run grok:
 
 ```bash
-python3 -m venv "$HOME/.venv"
-"$HOME/.venv/bin/python" -m pip install --upgrade pip
-"$HOME/.venv/bin/python" -m pip install /path/to/grok_bot_build_bridge-0.38.0-py3-none-any.whl
+python3 -m venv "$HOME/.local/share/grok-bot-build-bridge/venv"
+"$HOME/.local/share/grok-bot-build-bridge/venv/bin/python" -m pip install --upgrade pip
+"$HOME/.local/share/grok-bot-build-bridge/venv/bin/python" -m pip install /path/to/grok_bot_build_bridge-0.39.0-py3-none-any.whl
 ```
 
-The absolute path `$HOME/.venv/bin/grok-bot-build-bridge` is the only companion path Windows needs. The first dry-run creates `$HOME/.config/grok-bot-build-bridge/consent.key` (mode 0600). There is no model-settings file for this command. The model id and the expected `modelUsage` key travel in the request. `docs/SETUP.md` is the install and setup path, including the one command inside WSL and what `setup` prints.
+Where the wheel comes from, and the git install that does not need a wheel file, are in `docs/SETUP.md`. The absolute path `$HOME/.local/share/grok-bot-build-bridge/venv/bin/grok-bot-build-bridge` is the companion path Windows needs. The first dry-run creates `$HOME/.config/grok-bot-build-bridge/consent.key` (mode 0600). There is no model-settings file for this command. The model id and the expected `modelUsage` key travel in the request. `docs/SETUP.md` is the install and setup path, including the one command inside WSL and what `setup` prints.
 
 ## Windows command
 
 PowerShell, no interpolation of the JSON:
 
 ```powershell
-Get-Content -Raw .\envelope.json | wsl.exe -d Ubuntu -u gbbbdemo --exec /home/gbbbdemo/.venv/bin/grok-bot-build-bridge invoke
+Get-Content -Raw .\envelope.json | wsl.exe -d Ubuntu -u gbbbdemo --exec /home/gbbbdemo/.local/share/grok-bot-build-bridge/venv/bin/grok-bot-build-bridge invoke
 ```
 
 `gbbbdemo` and `/home/gbbbdemo` are fictional examples. Use the distro and user that are already running. `wsl.exe` must not be given a shell string (`bash -lc`, `bash -c`). Stdin of `wsl.exe` is stdin of `invoke`.

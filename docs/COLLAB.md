@@ -1,8 +1,8 @@
-# Task collaboration (0.38.0)
+# Task collaboration (0.39.0)
 
 `invoke` can carry a short coding task across more than one call. Each call is one JSON object on stdin and one JSON object on stdout. A long task is `task-open`, then `task-status` / `task-continue` / `task-propose` / `task-apply` / `task-check`. Nothing here opens a port or edits Grok's configuration. Install and the setup report are in `docs/SETUP.md`.
 
-The Bot's handle is `task_id`. If Grok's JSON result includes a session id, the bridge stores it in a private task file and does not return it. Each task keeps one private `0700` directory for every model turn, under `$XDG_STATE_HOME/grok-bot-build-bridge/task-cwd/<16 hex>` or `~/.local/state/grok-bot-build-bridge/task-cwd/<16 hex>`. It is not under `/tmp`, so a reboot does not delete it. `task-close`, and a task older than 24 hours, deletes that directory and drops the session id. If the directory is already gone, the error is `session_cwd_missing` and the hint is to start a new `task-open`. `--resume` is added only when a session id was captured. Selected files are packed again on every turn. The grok path is stored as given. Its realpath is pinned in the consent binding, so a symlink whose name is `grok` can point at a versioned binary.
+The Bot's handle is `task_id`. If Grok's JSON result includes a session id, the bridge stores it in a private task file and does not return it. Each task keeps one private `0700` directory for every model turn, under `$XDG_STATE_HOME/grok-bot-build-bridge/task-cwd/<16 hex>` or `~/.local/state/grok-bot-build-bridge/task-cwd/<16 hex>`. It is not under `/tmp`, so a reboot does not delete it. `task-close`, and a task older than 24 hours, deletes that directory and drops the session id. If the directory is already gone, the error is `session_cwd_missing` and `error.hint` is `Start a new task-open.` `--resume` is added only when a session id was captured. Selected files are packed again on every turn. The grok path is stored as given. Its realpath is pinned in the consent binding, so a symlink whose name is `grok` can point at a versioned binary.
 
 Every model call is dry-run first. The execute call repeats the envelope with `execute`, `allow_model_call`, and `confirm_send`. `max_turns` stays 1. Tools stay denied. A task does not write the workspace.
 
@@ -18,11 +18,29 @@ Required: `task_id`. No model call. The report is included only if a previous ca
 
 ## `task-continue`
 
-Required: `task_id`, `follow_up`. Optional: `show_report` (execute only), `timeout_sec`. Refuses with `session_unavailable` when no session was captured, `session_cwd_missing` when the task directory is gone, and `turn_cap` when `turns_used` is already `turns_max`. Execute requires `allow_model_call`. It reuses the task directory and passes `--resume` plus the same deny, sandbox, and one-turn flags. A follow-up after apply does not change `phase` away from `applied`.
+Required: `task_id`, `follow_up`. Optional: `show_report` (execute only), `timeout_sec`. Refuses with `session_unavailable` when no session was captured, `session_cwd_missing` when the task directory is gone (`error.hint` is `Start a new task-open.`), and `turn_cap` when `turns_used` is already `turns_max`. Execute requires `allow_model_call`. It reuses the task directory and passes `--resume` plus the same deny, sandbox, and one-turn flags. A follow-up does not change `phase` away from `applied` or `proposal_ready`. A dry-run cannot include `show_report`.
+
+```json
+{"schema":"gbbb.invoke/v1","op":"task-continue","task_id":"<task_id>","follow_up":"What remains?"}
+```
+
+The execute envelope repeats that object and adds the flags:
+
+```json
+{"schema":"gbbb.invoke/v1","op":"task-continue","task_id":"<task_id>","follow_up":"What remains?","execute":true,"allow_model_call":true,"confirm_send":"<consent_token>","show_report":true}
+```
 
 ## `task-propose`
 
-Required: `task_id`, `instruction`. Optional: `files` (a subset of the task files), `save_proposal`, `return_replacement`, `show_proposal`, `timeout_sec`. Those three display flags require execute. Format is `json-v1`. This is a model call and it counts toward `turns_max`. Execute requires `allow_model_call`. The response includes `result_status` and `model_identity`. `save_proposal: true` stores the set in the task file (`proposal_saved`). It does not write the workspace. `return_replacement: true` includes the replacement object and `base_sha256`.
+Required: `task_id`, `instruction`. Optional: `files` (a subset of the task files), `save_proposal`, `return_replacement`, `show_proposal`, `timeout_sec`. Those three display flags require execute. Format is `json-v1`. An accepted proposal counts toward `turns_max`. A rejected proposal does not: the error `code` is the parser reason (`proposal_malformed`, `proposal_chatter`, `proposal_wrong_schema`, and the other proposal codes), and `message` is that reason, not a generic refusal. `hint` says the turn was not counted. Execute requires `allow_model_call`. The response includes `result_status` and `model_identity`. `save_proposal: true` stores the set in the task file (`proposal_saved`). It does not write the workspace. `return_replacement: true` includes the replacement object and `base_sha256`. A dry-run cannot include `save_proposal`.
+
+```json
+{"schema":"gbbb.invoke/v1","op":"task-propose","task_id":"<task_id>","instruction":"Change both files."}
+```
+
+```json
+{"schema":"gbbb.invoke/v1","op":"task-propose","task_id":"<task_id>","instruction":"Change both files.","execute":true,"allow_model_call":true,"confirm_send":"<consent_token>","save_proposal":true,"show_proposal":true}
+```
 
 ## `task-apply`
 
@@ -30,7 +48,7 @@ Required: `task_id`. A saved proposal is required. No model call. Preview (no `c
 
 ## `task-check`
 
-Required: `task_id`, `check`. The only catalog id is `pytest-quiet`. Execute first runs `python -m pytest --version`. If that fails, the result is `check_unavailable` with reason `pytest not importable` and a bounded stderr tail. The test command is not started. `python` defaults to the interpreter running the bridge, which often cannot import pytest. Set `python` to an absolute interpreter that can, including a system interpreter with pytest in the user site. `setup --live` reports whether the interpreter it used can. The test command is `<python> -m pytest -q --tb=line -p no:cacheprovider` with a minimal `PATH` (`/usr/bin:/bin`). User-site packages stay visible. Dry-run returns the argument shape and a consent token, without this machine's interpreter path. A missing interpreter is `check_unavailable`. A timeout is `check_timeout`. Neither includes a traceback. A check is not a model command. It can still write tool caches. Any other check id is `check_refused`.
+Required: `task_id`, `check`. The only catalog id is `pytest-quiet`. Execute first runs `python -m pytest --version`. If that fails, the result is `check_unavailable` with reason `pytest not importable` and a bounded stderr tail. The test command is not started. `python` defaults to the interpreter running the bridge, which often cannot import pytest. Set `python` to an absolute interpreter that can, including a system interpreter with pytest in the user site. `setup --live` reports whether the interpreter it used can. The test command is `<python> -m pytest -q --tb=line -p no:cacheprovider` with a minimal `PATH` (`/usr/bin:/bin`). User-site packages stay visible. Dry-run returns the argument shape and a consent token, without this machine's interpreter path. A missing interpreter is `check_unavailable`. Its `stderr_tail` redacts the interpreter path to the basename. A timeout is `check_timeout`. Neither includes a traceback. A check is not a model command. It can still write tool caches. It does not change `phase` when that phase is `applied` or `proposal_ready`. Any other check id is `check_refused`.
 
 ## `task-close`
 
