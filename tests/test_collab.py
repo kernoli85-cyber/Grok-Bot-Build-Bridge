@@ -419,12 +419,78 @@ def test_install_script_refuses_a_nonempty_directory(tmp_path):
     assert (occupied / "keep.txt").read_text() == "x"
 
 
-def test_ci_publishes_the_wheel_for_download():
+def test_ci_publishes_the_package_job_wheel():
     from pathlib import Path
     text = (Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml").read_text()
+    release = text.split("  release:", 1)[1]
+    assert "actions/download-artifact@v4" in release
     assert "name: grok-bot-build-bridge-wheel" in text
-    assert "gh release create" in text
-    assert ".whl.sha256" in text
+    assert "python -m build" not in release
+    assert "sha256sum -c" in release
+
+
+def test_chatter_rejection_starts_a_fresh_session(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    bindir = tmp_path / "bin"
+    bindir.mkdir(mode=0o755)
+    log = tmp_path / "calls.jsonl"
+    proposal = json.dumps({
+        "schema": "gbbb.file_replacements/v1",
+        "files": [{"path": "calc.py", "content": "def add(a, b):\n    return a + b\n"}],
+    })
+    dummy = bindir / "grok"
+    dummy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys\n"
+        f"log = {str(log)!r}\n"
+        f"proposal = {proposal!r}\n"
+        "cwd = sys.argv[sys.argv.index('--cwd') + 1]\n"
+        "resume = '--resume' in sys.argv\n"
+        "open(log, 'a').write(json.dumps({'cwd': cwd, 'resume': resume}) + '\\n')\n"
+        "prompt = sys.argv[sys.argv.index('--single') + 1]\n"
+        "base = {'stopReason': 'end_turn', 'num_turns': 1,\n"
+        "        'usage': {'input_tokens': 1, 'output_tokens': 1},\n"
+        "        'modelUsage': {'provider-model-id': {}}, 'sessionId': 'sess-demo-1'}\n"
+        "if 'You propose' in prompt and resume:\n"
+        "    base['text'] = '```\\nnot a proposal\\n```'\n"
+        "elif 'You propose' in prompt:\n"
+        "    base['text'] = proposal\n"
+        "    base['sessionId'] = 'sess-fresh'\n"
+        "else:\n"
+        "    base['text'] = 'Turn 1. No files edited.'\n"
+        "print(json.dumps(base))\n")
+    dummy.chmod(0o755)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Explain add.", "turns_max": 3,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    assert code == 0
+    task_file = tmp_path / "config" / "grok-bot-build-bridge" / "tasks" / f"{task['task_id']}.json"
+    original_cwd = json.loads(task_file.read_text())["session_cwd"]
+    propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+               "instruction": "Change the file."}
+    code, pdry = _run(propose, capsys)
+    code, rejected = _run(dict(propose, execute=True, allow_model_call=True,
+                               confirm_send=pdry["consent_token"]), capsys)
+    assert rejected["error"]["code"] == "proposal_chatter"
+    assert "fresh Grok session" in rejected["error"]["hint"]
+    assert rejected["error"]["turns_used"] == 1
+    stored = json.loads(task_file.read_text())
+    assert stored["task_id"] == task["task_id"] and stored["session_id"] is None
+    assert stored["session_cwd"] != original_cwd and os.path.isdir(stored["session_cwd"])
+    assert not os.path.exists(original_cwd)
+    code, pdry = _run(propose, capsys)
+    code, accepted = _run(dict(propose, execute=True, allow_model_call=True,
+                               confirm_send=pdry["consent_token"], save_proposal=True), capsys)
+    assert code == 0 and accepted["proposal_saved"] is True and accepted["turn"] == 2, accepted
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    propose_rows = rows[1:]
+    assert propose_rows[0]["resume"] is True and propose_rows[0]["cwd"] == original_cwd
+    assert propose_rows[1]["resume"] is False and propose_rows[1]["cwd"] == stored["session_cwd"]
+    assert json.loads(task_file.read_text())["session_id"] == "sess-fresh"
 
 
 def test_version_flag():

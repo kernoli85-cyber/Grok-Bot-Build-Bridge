@@ -213,6 +213,23 @@ def make_task_cwd(task_id: str) -> str:
     return str(path)
 
 
+def _replace_session_cwd(doc: dict) -> str:
+    """Drop the resumed Grok session and allocate a new private directory.
+
+    The task id and turn count stay. The old directory is removed after the
+    task file points at the new one.
+    """
+    import secrets
+    old = doc.get("session_cwd")
+    fresh = make_task_cwd(secrets.token_hex(8))
+    doc["session_id"] = None
+    doc["session_cwd"] = fresh
+    _write_task(doc)
+    if old != fresh:
+        _remove_cwd(old)
+    return fresh
+
+
 def _remove_cwd(path: Any) -> None:
     if not _cwd_owned(path):
         return
@@ -553,18 +570,26 @@ def task_propose(obj: dict) -> tuple[dict, int]:
                 "proposal_saved": False}, 0
     if obj.get("confirm_send") != token:
         raise CollabError("consent_mismatch", "token does not match this propose")
-    res, _session, raw, _shown, _cwd = _run_model(
+    res, session, raw, _shown, _cwd = _run_model(
         doc["executable"], packed.prompt, choice, resume=doc.get("session_id"), show=False,
         timeout_sec=timeout_sec, cwd=doc.get("session_cwd"), keep_cwd=True)
     from .proposal import ProposalError, parse_proposal
     try:
         proposed = parse_proposal(raw, files, fmt=fmt, nonce="")
     except ProposalError as exc:
-        raise CollabError(
-            exc.code, exc.message,
-            hint="This rejected proposal did not count toward turns_max. You can task-propose again.",
-            turns_used=doc["turns_used"], turns_max=doc["turns_max"]) from None
+        _replace_session_cwd(doc)
+        if exc.code == "proposal_chatter":
+            hint = ("This rejected proposal did not count toward turns_max. "
+                    "The next task-propose starts a fresh Grok session in this same task. "
+                    "The task id is unchanged.")
+        else:
+            hint = ("This rejected proposal did not count toward turns_max. "
+                    "The next task-propose starts a fresh Grok session in this same task.")
+        raise CollabError(exc.code, exc.message, hint=hint,
+                          turns_used=doc["turns_used"], turns_max=doc["turns_max"]) from None
     doc["turns_used"] += 1
+    if isinstance(session, str) and session:
+        doc["session_id"] = session
     ptoken = proposal_token(key, files, bases, proposed, fmt=fmt)
     saved = None
     if save:

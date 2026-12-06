@@ -98,33 +98,23 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Download the package-job wheel
+        uses: actions/download-artifact@v4
         with:
-          python-version: "3.12"
-      - name: Build wheel
-        run: |
-          python -m pip install --upgrade pip build
-          python -m build --wheel
-      - name: Write wheel sha256
-        shell: bash
-        run: |
-          python - <<'PY'
-          import hashlib, pathlib
-          wheels = sorted(pathlib.Path("dist").glob("grok_bot_build_bridge-*-py3-none-any.whl"))
-          if len(wheels) != 1:
-              raise SystemExit("expected one wheel")
-          wheel = wheels[0]
-          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
-          pathlib.Path(str(wheel) + ".sha256").write_text(
-              f"{digest}  {wheel.name}\n", encoding="utf-8")
-          PY
+          name: grok-bot-build-bridge-wheel
+          path: dist
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/grok_bot_build_bridge-*-py3-none-any.whl dist/grok_bot_build_bridge-*-py3-none-any.whl.sha256 \
+          set -eu
+          cd dist
+          sum=$(echo grok_bot_build_bridge-*-py3-none-any.whl.sha256)
+          sha256sum -c "$sum"
+          wheel=${sum%.sha256}
+          gh release create "${GITHUB_REF_NAME}" "$wheel" "$sum" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
-            --notes "Wheel and SHA256 for ${GITHUB_REF_NAME}. Install steps are in docs/SETUP.md. This release does not change Grok configuration."
+            --notes "Wheel and SHA256 for ${GITHUB_REF_NAME}. These are the package-job bytes, not a second build. Install steps are in docs/SETUP.md. This release does not change Grok configuration."

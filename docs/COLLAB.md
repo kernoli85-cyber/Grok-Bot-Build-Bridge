@@ -1,4 +1,4 @@
-# Task collaboration (0.39.0)
+# Task collaboration (0.40.0)
 
 `invoke` can carry a short coding task across more than one call. Each call is one JSON object on stdin and one JSON object on stdout. A long task is `task-open`, then `task-status` / `task-continue` / `task-propose` / `task-apply` / `task-check`. Nothing here opens a port or edits Grok's configuration. Install and the setup report are in `docs/SETUP.md`.
 
@@ -32,7 +32,7 @@ The execute envelope repeats that object and adds the flags:
 
 ## `task-propose`
 
-Required: `task_id`, `instruction`. Optional: `files` (a subset of the task files), `save_proposal`, `return_replacement`, `show_proposal`, `timeout_sec`. Those three display flags require execute. Format is `json-v1`. An accepted proposal counts toward `turns_max`. A rejected proposal does not: the error `code` is the parser reason (`proposal_malformed`, `proposal_chatter`, `proposal_wrong_schema`, and the other proposal codes), and `message` is that reason, not a generic refusal. `hint` says the turn was not counted. Execute requires `allow_model_call`. The response includes `result_status` and `model_identity`. `save_proposal: true` stores the set in the task file (`proposal_saved`). It does not write the workspace. `return_replacement: true` includes the replacement object and `base_sha256`. A dry-run cannot include `save_proposal`.
+Required: `task_id`, `instruction`. Optional: `files` (a subset of the task files), `save_proposal`, `return_replacement`, `show_proposal`, `timeout_sec`. Those three display flags require execute. Format is `json-v1`. An accepted proposal counts toward `turns_max`. A rejected proposal does not: the error `code` is the parser reason (`proposal_malformed`, `proposal_chatter`, `proposal_wrong_schema`, and the other proposal codes), and `message` is that reason, not a generic refusal. The task id stays. The bridge drops the resumed Grok session and the next `task-propose` uses a new private directory with no `--resume`, so a rejected reply is not sent back to the model. For `proposal_chatter`, `hint` says that the next `task-propose` starts a fresh Grok session in this same task. Execute requires `allow_model_call`. The response includes `result_status` and `model_identity`. `save_proposal: true` stores the set in the task file (`proposal_saved`). It does not write the workspace. `return_replacement: true` includes the replacement object and `base_sha256`. A dry-run cannot include `save_proposal`.
 
 ```json
 {"schema":"gbbb.invoke/v1","op":"task-propose","task_id":"<task_id>","instruction":"Change both files."}

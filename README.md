@@ -2,7 +2,7 @@
 
 Companion library/CLI scaffolding that connects **Grok Bot** (orchestration, webhooks, skills) with local **Grok Build** on Windows — **native PowerShell and/or WSL2**.
 
-This package does **not** silently install Grok Build or WSL, does **not** expose an arbitrary remote shell API, and does **not** execute `grok` from the demo CLI commands.
+This package does **not** silently install Grok Build or WSL, does **not** expose an arbitrary remote shell API, and does **not** execute `grok` from the demo CLI commands. Collaboration invoke was tested with grok 1.0.100. Download the wheel from the GitHub Release described in `docs/SETUP.md`. That download does not require a GitHub login.
 
 ## Compatibility (truthful)
 

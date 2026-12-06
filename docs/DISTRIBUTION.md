@@ -4,7 +4,7 @@
 
 Install inside WSL. The download URL and the venv path are in `docs/SETUP.md`. The venv is `$HOME/.local/share/grok-bot-build-bridge/venv`.
 
-- Build artifacts are produced in CI (`python -m build`). The Linux package job uploads the wheel and a `.sha256` file as the artifact `grok-bot-build-bridge-wheel`. A `v*` tag runs a release job that attaches those two files to a GitHub Release. They are **not** published to PyPI.
+- Build artifacts are produced in CI (`python -m build`). The Linux package job uploads the wheel and a `.sha256` file. A `v*` tag publishes those same bytes as the GitHub Release. The Release `.sha256` is the check for the Release asset. They are **not** published to PyPI. The anonymous download path is `docs/SETUP.md`.
 - Preferences (`preferences.json`) and webhook config live under the user config root; uninstalling the wheel does not delete them.
 - Tests use `bridge-dummy` only; real grok requires discovered executable + explicit `--execute`.
 

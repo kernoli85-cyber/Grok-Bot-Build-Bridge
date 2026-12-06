@@ -6,38 +6,34 @@ The bridge installs inside an already running WSL distro. Windows does not get a
 
 ## Get the wheel
 
-PyPI is not used. Two public places carry the same commit:
+The anonymous download is the GitHub Release. No GitHub login is required. PyPI is not used.
 
-- A GitHub Release for tag `v0.39.0`, when that tag's release job succeeds. The assets are the wheel and a `.sha256` file:
+`https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge/releases/download/v0.40.0/grok_bot_build_bridge-0.40.0-py3-none-any.whl`
 
-  `https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge/releases/download/v0.39.0/grok_bot_build_bridge-0.39.0-py3-none-any.whl`
+`https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge/releases/download/v0.40.0/grok_bot_build_bridge-0.40.0-py3-none-any.whl.sha256`
 
-  `https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge/releases/download/v0.39.0/grok_bot_build_bridge-0.39.0-py3-none-any.whl.sha256`
+The Release asset is the wheel the Linux package job already built. The release job uploads those bytes and that `.sha256` file. It does not build a second wheel. The `.sha256` file next to the Release asset is the check for that asset.
 
-  Check the hash with `sha256sum -c grok_bot_build_bridge-0.39.0-py3-none-any.whl.sha256`.
-
-- The CI artifact `grok-bot-build-bridge-wheel` on the Linux package job of every run, including pull requests. The run page is `https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge/actions/runs/<run-id>`. Download:
+Run the check from the directory that contains both files:
 
 ```bash
-gh run download --repo kernoli85-cyber/Grok-Bot-Build-Bridge <run-id> -n grok-bot-build-bridge-wheel
+sha256sum -c grok_bot_build_bridge-0.40.0-py3-none-any.whl.sha256
 ```
 
-That directory contains the wheel and the `.sha256` file. `<run-id>` is the number in the run URL.
+A local rebuild, or a wheel built by `pip install` from git, can have a different hash. Do not compare those builds to the Release `.sha256`.
 
-Install from the git ref with no separate wheel file. A tag and a commit both work:
+Install from the git tag with no separate wheel file:
 
 ```bash
-python3 -m pip install "git+https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge.git@v0.39.0"
+python3 -m pip install "git+https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge.git@v0.40.0"
 ```
-
-Creating the GitHub Release needs a token that can publish releases. The workflow job `release` does that on a `v*` tag. If that job cannot publish, the CI artifact and the git install above are the download path.
 
 ## One command inside WSL
 
 From the distro, as the non-root user who will run grok:
 
 ```bash
-sh scripts/install-wsl.sh /path/to/grok_bot_build_bridge-0.39.0-py3-none-any.whl
+sh scripts/install-wsl.sh /path/to/grok_bot_build_bridge-0.40.0-py3-none-any.whl
 ```
 
 The default venv is `$HOME/.local/share/grok-bot-build-bridge/venv`. A second argument is an absolute venv path. The script creates a missing directory. It reuses a directory that is already a venv. It refuses a symlink, a file, and a non-empty directory that is not a venv, and it does not delete that directory. The same steps by hand:
@@ -45,7 +41,7 @@ The default venv is `$HOME/.local/share/grok-bot-build-bridge/venv`. A second ar
 ```bash
 python3 -m venv "$HOME/.local/share/grok-bot-build-bridge/venv"
 "$HOME/.local/share/grok-bot-build-bridge/venv/bin/python" -m pip install --upgrade pip
-"$HOME/.local/share/grok-bot-build-bridge/venv/bin/python" -m pip install /path/to/grok_bot_build_bridge-0.39.0-py3-none-any.whl
+"$HOME/.local/share/grok-bot-build-bridge/venv/bin/python" -m pip install /path/to/grok_bot_build_bridge-0.40.0-py3-none-any.whl
 "$HOME/.local/share/grok-bot-build-bridge/venv/bin/grok-bot-build-bridge" setup --live --format text
 ```
 
@@ -58,7 +54,7 @@ python3 -m venv "$HOME/.local/share/grok-bot-build-bridge/venv"
 - whether this process is WSL, a Windows host, or another Linux
 - the Grok path doctor's `wsl_grok` check found, when `which grok` did not
 - whether this interpreter can run `python -m pytest --version`, and which interpreter that was
-- `Suggested task-check python:` when this interpreter or `/usr/bin/python3` (then `/usr/bin/python`) can import pytest
+- `Suggested task-check python:` when this interpreter or `/usr/bin/python3` (then `/usr/bin/python`) can import pytest for this user. A clean HOME can have none, and then the line is absent
 - a ready-to-paste argv
 
 The text summary ends with a `Paste:` line. A WSL process prints a `wsl.exe -d <distro> -u <user> --exec <venv>/bin/grok-bot-build-bridge invoke` command. Pipe one JSON object into it. Do not wrap it in `bash -lc` or `bash -c`.
@@ -67,7 +63,7 @@ The text summary ends with a `Paste:` line. A WSL process prints a `wsl.exe -d <
 
 ## Pytest for task-check
 
-`task-check` runs `python -m pytest`. The bridge's own venv often does not have pytest. Set the envelope field `python` to the absolute interpreter on the `Suggested task-check python:` line. That is `/usr/bin/python3` when pytest imports there and the bridge venv cannot. A system interpreter can see pytest installed in the user site. If the preflight fails, the check returns `check_unavailable` with reason `pytest not importable` and a short stderr tail. The tail keeps the interpreter basename and does not include its directory. The test command does not start.
+`task-check` runs `python -m pytest`. The bridge's own venv often does not have pytest. Set the envelope field `python` to the absolute interpreter on the `Suggested task-check python:` line when that line is present. The suggestion is an interpreter for which pytest imports as this user. A clean HOME can have no such interpreter, and then setup does not invent one. `/usr/bin/python3` is suggested when pytest imports there and the bridge venv cannot. A system interpreter can see pytest installed in the user site. If the preflight fails, the check returns `check_unavailable` with reason `pytest not importable` and a short stderr tail. The tail keeps the interpreter basename and does not include its directory. The test command does not start.
 
 ## Learning the modelUsage key
 
