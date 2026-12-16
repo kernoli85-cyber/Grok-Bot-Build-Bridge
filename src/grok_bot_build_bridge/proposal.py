@@ -371,8 +371,89 @@ def _fenced_json(text: str) -> bool:
     return inner.startswith("{") or inner.startswith("[")
 
 
-def parse_replacements(text: str, selection: list[str]) -> dict[str, str]:
-    """Accept exactly one replacement object. Reject chatter, fences, and extra paths."""
+_ROOT_KEYS = frozenset({"schema", "files"})
+_FILE_KEYS = frozenset({"path", "content"})
+_CLOSERS = ("}", "]}")
+
+
+def _complete_json(text: str) -> tuple[Any, int] | None:
+    decoder = json.JSONDecoder(object_pairs_hook=_no_dupes)
+    try:
+        obj, end = decoder.raw_decode(text)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    if text[end:].strip():
+        return None
+    return obj, end
+
+
+def _one_closer(text: str) -> tuple[str, Any] | None:
+    """Append one trailing closer only when exactly one choice parses as one value."""
+    winners: list[tuple[str, Any]] = []
+    for suffix in _CLOSERS:
+        parsed = _complete_json(text + suffix)
+        if parsed is not None:
+            winners.append((suffix, parsed[0]))
+    if len(winners) != 1:
+        return None
+    return winners[0]
+
+
+def _rewrite_keys(obj: dict, allowed: frozenset[str], repairs: list[str]) -> dict:
+    groups: dict[str, list[str]] = {}
+    for key in obj:
+        if not isinstance(key, str):
+            raise ProposalError("proposal_wrong_schema", "replacement keys must be strings")
+        bare = key.strip()
+        if bare in allowed:
+            groups.setdefault(bare, []).append(key)
+    rewritten: dict[str, Any] = {}
+    for key, value in obj.items():
+        bare = key.strip() if isinstance(key, str) else key
+        use = key
+        if isinstance(key, str) and bare in allowed and bare != key:
+            if len(groups.get(bare, [])) == 1 and bare not in obj:
+                use = bare
+                repairs.append(f"stripped_key {bare}")
+        if use in rewritten:
+            raise ProposalError("proposal_malformed", "model text repeats a key")
+        rewritten[use] = value
+    return rewritten
+
+
+def _repair_keys(obj: Any, repairs: list[str]) -> Any:
+    if not isinstance(obj, dict):
+        return obj
+    obj = _rewrite_keys(obj, _ROOT_KEYS, repairs)
+    rows = obj.get("files")
+    if isinstance(rows, list):
+        fixed = []
+        for row in rows:
+            fixed.append(_rewrite_keys(row, _FILE_KEYS, repairs) if isinstance(row, dict) else row)
+        obj["files"] = fixed
+    return obj
+
+
+def _unchanged_extra(path: str, content: str, read_current) -> bool:
+    if not isinstance(path, str) or not _PATH_RE.match(path):
+        return False
+    if any(part in {".", ".."} for part in path.split("/")):
+        return False
+    try:
+        data = read_current(path)
+    except Exception:
+        return False
+    return isinstance(data, (bytes, bytearray)) and bytes(data) == content.encode("utf-8")
+
+
+def parse_replacements(text: str, selection: list[str], *, repairs: list[str] | None = None,
+                       read_current=None) -> dict[str, str]:
+    """Accept exactly one replacement object. Reject chatter, fences, and extra paths.
+
+    Three slips are repaired only when the alternative is unambiguous: one missing
+    trailing ``}`` or ``]}``, whitespace around a known key, and an extra file whose
+    bytes match the current file. ``repairs`` receives a short note for each.
+    """
     if not isinstance(text, str) or not text.strip():
         raise ProposalError("proposal_empty", "model text is empty")
     stripped = text.strip()
@@ -382,22 +463,31 @@ def parse_replacements(text: str, selection: list[str]) -> dict[str, str]:
             mark = stripped.find("<<<")
         raise ProposalError("proposal_chatter", "model text contains a fence or extra wrapping",
                             parse_offset=mark, parse_reason="fence")
+    notes = repairs if repairs is not None else []
     decoder = json.JSONDecoder(object_pairs_hook=_no_dupes)
     try:
         obj, end = decoder.raw_decode(stripped)
     except json.JSONDecodeError as exc:
-        raise ProposalError("proposal_malformed", "model text is not one JSON object",
-                            parse_offset=exc.pos, parse_reason=_json_reason(exc)) from None
+        if exc.pos < len(stripped):
+            raise ProposalError("proposal_malformed", "model text is not one JSON object",
+                                parse_offset=exc.pos, parse_reason=_json_reason(exc)) from None
+        chosen = _one_closer(stripped)
+        if chosen is None:
+            raise ProposalError("proposal_malformed", "model text is not one JSON object",
+                                parse_offset=exc.pos, parse_reason=_json_reason(exc)) from None
+        suffix, obj = chosen
+        notes.append(f"appended_closer {suffix}")
+        end = len(stripped) + len(suffix)
     except (ValueError, RecursionError):
         raise ProposalError("proposal_malformed", "model text is not one JSON object") from None
-    if stripped[end:].strip():
+    if stripped[end:].strip() if end <= len(stripped) else "":
         raise ProposalError("proposal_duplicate_json", "model text has more than one JSON value")
-    if not isinstance(obj, dict) or set(obj) != {"schema", "files"} or obj.get("schema") != REPLACEMENT_SCHEMA:
-        raise ProposalError("proposal_wrong_schema", f"replacement schema must be {REPLACEMENT_SCHEMA}")
-    return validate_replacement_object(obj, selection)
+    obj = _repair_keys(obj, notes)
+    return validate_replacement_object(obj, selection, repairs=notes, read_current=read_current)
 
 
-def validate_replacement_object(obj: Any, selection: list[str]) -> dict[str, str]:
+def validate_replacement_object(obj: Any, selection: list[str], *, repairs: list[str] | None = None,
+                                read_current=None) -> dict[str, str]:
     """Local authority for a replacement object. Ignores how the bytes were produced."""
     if not isinstance(obj, dict) or set(obj) != {"schema", "files"} or obj.get("schema") != REPLACEMENT_SCHEMA:
         raise ProposalError("proposal_wrong_schema", f"replacement schema must be {REPLACEMENT_SCHEMA}")
@@ -406,11 +496,19 @@ def validate_replacement_object(obj: Any, selection: list[str]) -> dict[str, str
         raise ProposalError("proposal_empty", "replacement lists no files")
     found: dict[str, str] = {}
     allowed = set(selection)
+    dropped: list[str] = []
     for row in rows:
         if not isinstance(row, dict) or set(row) != {"path", "content"}:
             raise ProposalError("proposal_wrong_schema", "each file needs path and content only")
         path, content = row["path"], row["content"]
-        if not isinstance(path, str) or not isinstance(content, str) or path not in allowed or path in found:
+        if not isinstance(path, str) or not isinstance(content, str):
+            raise ProposalError("proposal_wrong_path", "path is not exactly one selected file")
+        if path not in allowed:
+            if read_current is not None and _unchanged_extra(path, content, read_current):
+                dropped.append(path)
+                continue
+            raise ProposalError("proposal_wrong_path", "path is not exactly one selected file")
+        if path in found:
             raise ProposalError("proposal_wrong_path", "path is not exactly one selected file")
         if _BAD.search(content) or "\r" in content:
             raise ProposalError("proposal_not_utf8", "proposed content is not plain UTF-8 text")
@@ -419,6 +517,9 @@ def validate_replacement_object(obj: Any, selection: list[str]) -> dict[str, str
         found[path] = content
     if set(found) != allowed:
         raise ProposalError("proposal_partial", "replacement does not cover every selected file")
+    if repairs is not None:
+        for path in dropped:
+            repairs.append(f"dropped_unchanged {path}")
     return found
 
 
@@ -487,9 +588,10 @@ def parse_literal(text: str, selection: list[str], nonce: str) -> dict[str, str]
     return found
 
 
-def parse_proposal(text: str, selection: list[str], *, fmt: str, nonce: str) -> dict[str, str]:
+def parse_proposal(text: str, selection: list[str], *, fmt: str, nonce: str,
+                   repairs: list[str] | None = None, read_current=None) -> dict[str, str]:
     if fmt == "json-v1":
-        return parse_replacements(text, selection)
+        return parse_replacements(text, selection, repairs=repairs, read_current=read_current)
     if fmt == "literal-v1":
         return parse_literal(text, selection, nonce)
     raise ProposalError("proposal_wrong_schema", "replacement format is not supported")

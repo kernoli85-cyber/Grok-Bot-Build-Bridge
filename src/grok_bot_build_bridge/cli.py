@@ -306,6 +306,13 @@ def cmd_repo_plan(args: argparse.Namespace) -> int:
     return 0 if plan["status"] in {"planned", "partial"} else 2
 
 
+def cmd_selftest(_args: argparse.Namespace) -> int:
+    from .collab import format_selftest, run_selftest
+    report = run_selftest()
+    sys.stdout.write(format_selftest(report))
+    return 0 if report.get("ok") else 1
+
+
 def cmd_watch(args: argparse.Namespace) -> int:
     import re
     from .session_watch import follow_log, render_log
@@ -1485,6 +1492,10 @@ def build_parser() -> argparse.ArgumentParser:
         "invoke",
         help="JSON stdin envelope: ask, propose, apply, or a task op inside POSIX/WSL",
     ).set_defaults(func=cmd_invoke)
+    sub.add_parser(
+        "selftest",
+        help="Model-free checks for preview warnings and task-repin. Does not call Grok",
+    ).set_defaults(func=cmd_selftest)
     p_watch = sub.add_parser("watch", help="Print the task event log. Does not call Grok")
     p_watch.add_argument("task_id")
     p_watch.add_argument("--follow", action="store_true", help="Keep printing new events")

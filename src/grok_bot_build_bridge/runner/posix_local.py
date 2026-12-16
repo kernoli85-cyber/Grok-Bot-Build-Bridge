@@ -178,29 +178,110 @@ def _kill_group(pgid: int) -> str:
         return "unproven"
 
 
+def _open_capture(path: str) -> int:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    return fd
+
+
+def _read_capped(path: str, cap: int) -> tuple[bytes, bool]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return b"", False
+    chunks: list[bytes] = []
+    total = 0
+    cut = False
+    try:
+        while total <= cap:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            if total + len(chunk) > cap:
+                chunks.append(chunk[: cap - total])
+                cut = True
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks), cut
+
+
+def _file_bigger(path: str, cap: int) -> bool:
+    try:
+        return os.stat(path).st_size > cap
+    except OSError:
+        return False
+
+
 def run_local(plan: LocalPlan, *, show_answer: bool = False, capture_text: bool = False,
               structured_channel: bool = False, capture_session: bool = False,
-              keep_cwd: bool = False, spool_path: str | None = None) -> dict:
-    """Run once. Never retries. Returns a redacted status dict (no prompt/paths/session)."""
+              keep_cwd: bool = False, spool_path: str | None = None,
+              on_spawn=None) -> dict:
+    """Run once. Never retries. Returns a redacted status dict (no prompt/paths/session).
+
+    When ``spool_path`` is set, the child's stdout and stderr are that file and a
+    sibling ``.err`` file. The kernel writes them, so a killed parent does not
+    drop the result. ``on_spawn`` receives the child pid before the wait.
+    """
     require_posix_nonroot()
-    p = subprocess.Popen(list(plan.argv), cwd=plan.cwd, env=_minimal_env(), stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                         close_fds=True, shell=False)
+    stdout_fd = None
+    stderr_fd = None
+    err_path = None
+    direct = bool(spool_path)
+    try:
+        if direct:
+            stdout_fd = _open_capture(spool_path)
+            err_path = spool_path + ".err"
+            stderr_fd = _open_capture(err_path)
+            stdout_arg: int | None = stdout_fd
+            stderr_arg: int | None = stderr_fd
+        else:
+            stdout_arg = subprocess.PIPE
+            stderr_arg = subprocess.PIPE
+        p = subprocess.Popen(list(plan.argv), cwd=plan.cwd, env=_minimal_env(), stdin=subprocess.DEVNULL,
+                             stdout=stdout_arg, stderr=stderr_arg, start_new_session=True,
+                             close_fds=True, shell=False)
+    finally:
+        if stdout_fd is not None:
+            os.close(stdout_fd)
+        if stderr_fd is not None:
+            os.close(stderr_fd)
+    if on_spawn is not None:
+        try:
+            on_spawn(p.pid)
+        except Exception:
+            _kill_group(p.pid)
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            raise
     out: list[bytes] = []
     err: list[bytes] = []
     o_cut: list[bool] = []
     e_cut: list[bool] = []
     cap_hit = threading.Event()
-    spool = None
-    if spool_path:
-        spool = os.open(spool_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
-    ts = [threading.Thread(target=_reader, args=(p.stdout, MAX_RESULT_BYTES, out, o_cut, cap_hit, spool), daemon=True),
-          threading.Thread(target=_reader, args=(p.stderr, STDERR_CAP, err, e_cut, threading.Event()), daemon=True)]
-    for t in ts:
-        t.start()
+    ts: list[threading.Thread] = []
+    if not direct:
+        ts = [threading.Thread(target=_reader, args=(p.stdout, MAX_RESULT_BYTES, out, o_cut, cap_hit), daemon=True),
+              threading.Thread(target=_reader, args=(p.stderr, STDERR_CAP, err, e_cut, threading.Event()), daemon=True)]
+        for t in ts:
+            t.start()
     deadline = time.monotonic() + plan.host_deadline_sec
     timed_out = False
+    truncated = False
     while p.poll() is None:
+        if direct and spool_path and _file_bigger(spool_path, MAX_RESULT_BYTES):
+            truncated = True
+            break
         if cap_hit.is_set():
             break
         if time.monotonic() >= deadline:
@@ -214,18 +295,27 @@ def run_local(plan: LocalPlan, *, show_answer: bool = False, capture_text: bool 
         cleanup = "unproven"
     for t in ts:
         t.join(timeout=2)
-    if spool is not None:
-        os.close(spool)
+    if ts and any(t.is_alive() for t in ts):
+        cleanup = "unproven"  # a descendant outside the group still holds our pipes (daemon reader left)
+    rc = p.returncode
+    if direct and spool_path:
+        stdout, cut = _read_capped(spool_path, MAX_RESULT_BYTES)
+        truncated = truncated or cut
+        err_bytes, err_cut = _read_capped(err_path or "", STDERR_CAP)
+        e_cut = [True] if err_cut else []
+        if err_path:
+            try:
+                os.unlink(err_path)
+            except OSError:
+                pass
         try:
             os.chmod(spool_path, 0o600)
         except OSError:
             pass
-    if any(t.is_alive() for t in ts):
-        cleanup = "unproven"  # a descendant outside the group still holds our pipes (daemon reader left)
-    rc = p.returncode
-    truncated = bool(o_cut)
-    stdout = b"".join(out)
-    err_bytes = b"".join(err)
+    else:
+        truncated = bool(o_cut)
+        stdout = b"".join(out)
+        err_bytes = b"".join(err)
     session_gone = b"folder no longer exists" in err_bytes.lower()
     summary = parse_grok_json_result(
         stdout, truncated=truncated, expected_models=plan.expected_models,

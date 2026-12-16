@@ -1,4 +1,4 @@
-# Task collaboration (0.42.0)
+# Task collaboration (0.43.0)
 
 `invoke` can carry a short coding task across more than one call. Each call is one JSON object on stdin and one JSON object on stdout. A long task is `task-open`, then `task-status` / `task-continue` / `task-propose` / `task-apply` / `task-check`. Nothing here opens a port or edits Grok's configuration. Install and the setup report are in `docs/SETUP.md`.
 
@@ -78,6 +78,10 @@ The consent token binds `timeout_sec`. Changing it between dry-run and execute i
 `watch --follow` prints the same readable lines as a one-shot `watch`, plus a heartbeat while a model call is running. Human CLI turns are not copied into the log: the bridge does not read `~/.grok`. Do not attach `codedb.snapshot`; that name is refused. Optional `context_files` on `task-open` are read-only. A `task-propose` that omits `files` does not include them. After a rejection the next propose re-injects the task goal.
 
 `task-apply` preview adds `preview_warnings` for a large shrink, dropped definitions, and, unless `syntax_check` is false, `py_compile` or `node --check` when that tool exists. `task-check` exit 5 is a warning. `task-repin` updates the pinned grok realpath and keeps the session. If the caller dies mid-turn, `task-status` shows `turn_state` and `task-recover` finishes the turn when Grok's result was spooled.
+
+Grok's stdout for a task turn is the spool file itself, so the bytes remain when the caller is killed. `task-recover` reads that file and does not start a new model call. `task-status` and `task-recover` clear a stale `running` turn when that process is gone and the spool is empty or not a finished result. The hint says the turn was not counted. A json-v1 proposal repairs only an unambiguous slip: one trailing `}` or `]}`, whitespace around a known key (`schema`, `files`, `path`, `content`), or an extra file whose bytes match the current file. Accepted repairs are listed in `repairs` and in the watch log. The task-open prompt treats the goal as work to remember, including paths that are not quoted yet.
+
+`grok-bot-build-bridge selftest` checks preview warnings (shrink, a dropped definition, a syntax error) and `task-repin` after a stand-in executable changes inode. It does not call a model, does not read `~/.grok`, and does not write the project.
 
 `task-propose` may set `create` to relative paths that do not exist and `delete` to existing files. Both are in the reviewed preview. Confirm creates a mode `0644` file or unlinks the named file. The set is not atomic. `files` may be `[]` when the call only creates or deletes.
 

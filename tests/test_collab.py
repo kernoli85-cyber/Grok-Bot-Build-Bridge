@@ -73,6 +73,7 @@ def _dummy(tmp_path):
         "    base['sessionId'] = 'sess-demo-1'\n"
         "else:\n"
         "    assert '--resume' not in sys.argv and 'Task. Do not edit' in prompt\n"
+        "    assert 'NOT_IN_CONTEXT' not in prompt and 'does not exist yet' in prompt\n"
         "    open(cwd + '/kept.txt', 'w').write('1')\n"
         "    base['text'] = 'Turn 1. No files edited.'\n"
         "    base['sessionId'] = 'sess-demo-1'\n"
@@ -703,6 +704,184 @@ def test_shrink_warning_and_repin(monkeypatch, tmp_path, capsys):
     code, rdry = _run(repin, capsys)
     code, done = _run(dict(repin, execute=True, confirm_send=rdry["consent_token"]), capsys)
     assert code == 0 and done["grok_session_id"] == "sess-demo-1", done
+
+
+def test_selftest_command_is_model_free(capsys):
+    from grok_bot_build_bridge.cli import main
+    assert main(["selftest"]) == 0
+    out = capsys.readouterr().out
+    assert "preview_shrink: passed" in out and "preview_syntax: passed" in out
+    assert "repin_keeps_session: passed" in out and out.strip().endswith("selftest: passed")
+
+
+def test_proposal_repairs_are_in_the_watch_log(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    (src / "same.txt").write_text("same\n")
+    os.chmod(src / "same.txt", 0o644)
+    slipped = (
+        '{"schema":"gbbb.file_replacements/v1","files":['
+        '{"path":"calc.py","content ":"def add(a, b):\\n    return a + b\\n"},'
+        '{"path":"same.txt","content":"same\\n"}'
+        ']'
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir(mode=0o755)
+    dummy = bindir / "grok"
+    dummy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys\n"
+        "prompt = sys.argv[sys.argv.index('--single') + 1]\n"
+        "base = {'stopReason': 'end_turn', 'num_turns': 1,\n"
+        "        'usage': {'input_tokens': 1, 'output_tokens': 1},\n"
+        "        'modelUsage': {'provider-model-id': {}}, 'sessionId': 'sess-demo-1'}\n"
+        "base['text'] = " + json.dumps(slipped) + " if 'You propose' in prompt else 'Turn 1. No files edited.'\n"
+        "print(json.dumps(base))\n")
+    dummy.chmod(0o755)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Add a later file.", "turns_max": 3,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    assert code == 0, task
+    propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+               "instruction": "Change calc."}
+    code, pdry = _run(propose, capsys)
+    code, done = _run(dict(propose, execute=True, allow_model_call=True, save_proposal=True,
+                           confirm_send=pdry["consent_token"]), capsys)
+    assert code == 0, done
+    assert "appended_closer }" in done["repairs"]
+    assert "stripped_key content" in done["repairs"]
+    assert "dropped_unchanged same.txt" in done["repairs"]
+    from grok_bot_build_bridge.cli import main
+    assert main(["watch", task["task_id"]]) == 0
+    watched = capsys.readouterr().out
+    assert "appended_closer }" in watched and "dropped_unchanged same.txt" in watched
+
+
+def test_stale_running_turn_is_cleared(monkeypatch, tmp_path, capsys):
+    import subprocess
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    from grok_bot_build_bridge.collab import _proc_start, _write_task
+    sleeper = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        live = {
+            "schema": "gbbb.task/v1", "task_id": "aaaaaaaaaaaaaaaa", "source": str(src),
+            "files": ["calc.py"], "phase": "open", "turns_used": 1, "turns_max": 4,
+            "session_id": "sess-demo-1", "session_cwd": str(src), "workdir": "project",
+            "executable": "/bin/sleep", "executable_realpath": "/bin/sleep",
+            "model": {"id": "LM-Studio", "kind": "custom_local",
+                      "expect_usage_keys": ["provider-model-id"]},
+            "created_at": __import__("time").time(), "proposal": None, "report": "",
+            "goal": "Explain add.", "context_files": [],
+            "turn_state": {"op": "task-propose", "status": "running", "pid": sleeper.pid,
+                           "pid_start": _proc_start(sleeper.pid), "since": 1},
+        }
+        _write_task(live)
+        code, body = _run({"schema": "gbbb.invoke/v1", "op": "task-status", "task_id": live["task_id"]}, capsys)
+        assert code == 0 and body["turn_state"]["status"] == "running" and "turn_cleared" not in body
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    dead = dict(live, task_id="bbbbbbbbbbbbbbbb",
+                turn_state={"op": "task-propose", "status": "running", "pid": sleeper.pid,
+                            "pid_start": "1", "since": 1})
+    _write_task(dead)
+    code, cleared = _run({"schema": "gbbb.invoke/v1", "op": "task-status", "task_id": dead["task_id"]}, capsys)
+    assert code == 0 and cleared.get("turn_cleared") is True and "turn_state" not in cleared
+    assert "not counted" in cleared["hint"]
+    code, again = _run({"schema": "gbbb.invoke/v1", "op": "task-recover", "task_id": dead["task_id"]}, capsys)
+    assert again["error"]["code"] == "nothing_to_recover"
+
+
+def test_killed_parent_spool_can_be_recovered(monkeypatch, tmp_path, capsys):
+    import signal
+    import subprocess
+    import time
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    bindir = tmp_path / "bin"
+    bindir.mkdir(mode=0o755)
+    dummy = bindir / "grok"
+    dummy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys, time\n"
+        "prompt = sys.argv[sys.argv.index('--single') + 1]\n"
+        "base = {'stopReason': 'end_turn', 'num_turns': 1,\n"
+        "        'usage': {'input_tokens': 1, 'output_tokens': 1},\n"
+        "        'modelUsage': {'provider-model-id': {}}}\n"
+        "if 'You propose' in prompt:\n"
+        "    time.sleep(3)\n"
+        "    base['text'] = 'recovered reply'\n"
+        "    base['sessionId'] = 'sess-recover-1'\n"
+        "else:\n"
+        "    base['text'] = 'Turn 1. No files edited.'\n"
+        "    base['sessionId'] = 'sess-demo-1'\n"
+        "print(json.dumps(base))\n")
+    dummy.chmod(0o755)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Explain add.", "turns_max": 4,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    assert code == 0, task
+    propose = {
+        "schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+        "instruction": "Change the code.",
+    }
+    code, pdry = _run(propose, capsys)
+    sent = dict(propose, execute=True, allow_model_call=True, save_proposal=True,
+                confirm_send=pdry["consent_token"])
+    envelope = tmp_path / "envelope.json"
+    envelope.write_text(json.dumps(sent))
+    child = subprocess.Popen(
+        [sys.executable, "-c",
+         "import sys\nfrom grok_bot_build_bridge.invoke import run_invoke\n"
+         "raise SystemExit(run_invoke(open(sys.argv[1], 'rb').read()))\n",
+         str(envelope)],
+        env=os.environ.copy(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    from grok_bot_build_bridge.state.paths import user_config_root, user_state_root
+    task_path = user_config_root() / "tasks" / f"{task['task_id']}.json"
+    spool = user_state_root() / "task-spool" / f"{task['task_id']}.out"
+    try:
+        deadline = time.time() + 8
+        pid = None
+        while time.time() < deadline:
+            if task_path.is_file():
+                state = json.loads(task_path.read_text()).get("turn_state") or {}
+                if state.get("pid"):
+                    pid = state["pid"]
+                    break
+            time.sleep(0.05)
+        assert pid, "child pid was not recorded"
+        assert not spool.is_file() or b"end_turn" not in spool.read_bytes()
+        os.kill(child.pid, signal.SIGKILL)
+        child.wait(timeout=5)
+        deadline = time.time() + 8
+        raw = b""
+        while time.time() < deadline:
+            if spool.is_file():
+                raw = spool.read_bytes()
+                if b"end_turn" in raw and b"sess-recover-1" in raw:
+                    break
+            time.sleep(0.05)
+        assert b"sess-recover-1" in raw
+        code, status = _run({"schema": "gbbb.invoke/v1", "op": "task-status", "task_id": task["task_id"]}, capsys)
+        assert status.get("result_ready") is True and status["turn_state"]["status"] == "running"
+        code, rdry = _run({"schema": "gbbb.invoke/v1", "op": "task-recover", "task_id": task["task_id"]}, capsys)
+        code, recovered = _run(dict(
+            schema="gbbb.invoke/v1", op="task-recover", task_id=task["task_id"],
+            execute=True, confirm_send=rdry["consent_token"]), capsys)
+        assert code == 0 and recovered.get("recovered") is True, recovered
+        assert recovered["grok_session_id"] == "sess-recover-1"
+        assert "turn_state" not in recovered
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
 
 
 def test_version_flag():

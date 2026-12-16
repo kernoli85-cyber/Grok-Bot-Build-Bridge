@@ -34,6 +34,45 @@ def test_rejects_malformed_schema_chatter_and_duplicate_json():
         assert exc.value.code == code
 
 
+def test_repairs_one_closer_spaced_key_and_identical_extra():
+    base = _obj([{"path": "notes/a.txt", "content": "next\n"}])
+    missing_object = base[:-1]
+    repairs: list[str] = []
+    found = parse_replacements(missing_object, SEL, repairs=repairs)
+    assert found == {"notes/a.txt": "next\n"}
+    assert repairs == ["appended_closer }"]
+    missing_array = base[:-2]
+    repairs = []
+    found = parse_replacements(missing_array, SEL, repairs=repairs)
+    assert found["notes/a.txt"] == "next\n" and repairs == ["appended_closer ]}"]
+    spaced = base.replace('"content":', '"content ":', 1)
+    repairs = []
+    found = parse_replacements(spaced, SEL, repairs=repairs)
+    assert found["notes/a.txt"] == "next\n" and repairs == ["stripped_key content"]
+    both = (
+        '{"schema":"gbbb.file_replacements/v1","files":['
+        '{"path":"notes/a.txt","content ":"next\\n"},'
+        '{"path":"other.txt","content":"same\\n"}]}'
+    )
+    repairs = []
+    found = parse_replacements(both, SEL, repairs=repairs, read_current=lambda path: b"same\n")
+    assert found == {"notes/a.txt": "next\n"}
+    assert "stripped_key content" in repairs and "dropped_unchanged other.txt" in repairs
+    with pytest.raises(ProposalError) as changed:
+        parse_replacements(both, SEL, read_current=lambda path: b"different\n")
+    assert changed.value.code == "proposal_wrong_path"
+    doubled = json.dumps({
+        "schema": "gbbb.file_replacements/v1",
+        "files": [{"path": "notes/a.txt", "content": "next\n", "content ": "next\n"}],
+    })
+    with pytest.raises(ProposalError) as schema:
+        parse_replacements(doubled, SEL)
+    assert schema.value.code == "proposal_wrong_schema"
+    with pytest.raises(ProposalError) as mid:
+        parse_replacements("{nope", SEL)
+    assert mid.value.code == "proposal_malformed"
+
+
 def test_identical_content_parses():
     found = parse_replacements(_obj([{"path": "notes/a.txt", "content": "same\n"}]), SEL)
     assert found == {"notes/a.txt": "same\n"}

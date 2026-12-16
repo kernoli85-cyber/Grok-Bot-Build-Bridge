@@ -147,7 +147,8 @@ def _text(data: bytes) -> tuple[str, int]:
 
 
 def pack_context(snapshot_dir: str, selections: list[str], question: str,
-                 *, _nonce: str | None = None, consent_key: bytes | None = None) -> PackedContext:
+                 *, _nonce: str | None = None, consent_key: bytes | None = None,
+                 preamble: str | None = None, question_label: str = "QUESTION") -> PackedContext:
     """With consent_key the fence tag is derived (keyed) from the canonical content, so a
     later recomputation over unchanged inputs yields the identical prompt."""
     if not selections or len(selections) > MAX_CONTEXT_FILES:
@@ -187,7 +188,9 @@ def pack_context(snapshot_dir: str, selections: list[str], question: str,
             raise ContextError("file_fence_collision", "selected file contains the fence tag")
         body = t if t.endswith("\n") else t + "\n"
         blocks.append(f"<<<GBBB-FILE {nonce} path={rel}>>>\n{body}<<<END {nonce}>>>\n")
-    prompt = PREAMBLE + "\n" + "".join(blocks) + "\nQUESTION: " + q + "\n"
+    head = PREAMBLE if preamble is None else preamble
+    label = question_label if question_label in {"QUESTION", "GOAL"} else "QUESTION"
+    prompt = head + "\n" + "".join(blocks) + f"\n{label}: " + q + "\n"
     size = len(prompt.encode())
     if size > ASK_MAX_PROMPT_BYTES:
         raise ContextError("context_too_large", "packed prompt exceeds the ask budget; select fewer/smaller files",

@@ -523,6 +523,12 @@ def run_invoke(raw: bytes) -> int:
         if list(now) != list(info["bases"]):
             raise ProposalError("source_changed", "selected files changed during the call")
         nonce = proposal_nonce(info["key"], list(info["bases"]), str(info["instruction"] or "").strip())
+        repairs: list[str] = []
+        reader = None
+        if isinstance(info.get("source"), str):
+            from .collab import _current_bytes
+            source = info["source"]
+            reader = lambda rel, source=source: _current_bytes(source, rel)
         if native_mode:
             from .proposal import validate_replacement_object
             if structured_state != "value":
@@ -532,12 +538,17 @@ def run_invoke(raw: bytes) -> int:
                     "invalid": "structured_output_invalid",
                 }.get(structured_state or "", "structured_output_absent")
                 raise ProposalError(code, "native structured output was not one object")
-            proposed = validate_replacement_object(structured_value, info["selection"])
+            proposed = validate_replacement_object(
+                structured_value, info["selection"], repairs=repairs, read_current=reader)
         else:
-            proposed = parse_proposal(captured or "", info["selection"], fmt=info["replacement_format"], nonce=nonce)
+            proposed = parse_proposal(
+                captured or "", info["selection"], fmt=info["replacement_format"], nonce=nonce,
+                repairs=repairs, read_current=reader)
         body["proposal"] = review(
             info["selection"], dict(info["bases"]), proposed, info["key"],
             show=checked["show_proposal"], fmt=info["replacement_format"])
+        if repairs:
+            body["proposal"]["repairs"] = repairs
         if checked.get("return_replacement"):
             path = info["selection"][0]
             body["proposal"]["base_sha256"] = hashlib.sha256(dict(info["bases"])[path].encode()).hexdigest()
