@@ -500,6 +500,10 @@ def parse_replacements(text: str, selection: list[str], *, repairs: list[str] | 
     if stripped[end:].strip() if end <= len(stripped) else "":
         raise ProposalError("proposal_duplicate_json", "model text has more than one JSON value")
     obj = _repair_keys(obj, notes)
+    _maybe_decline(obj, REPLACEMENT_SCHEMA)
+    if isinstance(obj, dict) and isinstance(obj.get("files"), list) and obj["files"]:
+        obj = {key: value for key, value in obj.items()
+               if not (isinstance(key, str) and key.strip() == "note")}
     return validate_replacement_object(obj, selection, repairs=notes, read_current=read_current,
                                        missing=missing)
 
@@ -643,7 +647,94 @@ def _decode_model_json(text: str, repairs: list[str]) -> Any:
     return obj
 
 
-def _apply_edit(text: str, edit: dict) -> str:
+def _bound_note(note: str) -> str:
+    kept = []
+    for ch in note:
+        if ch == "\n" or ch == "\t" or ord(ch) >= 32:
+            kept.append(ch)
+    shown = "".join(kept).strip()
+    return shown[:240]
+
+
+def _maybe_decline(obj: Any, schema: str) -> None:
+    """A correct schema with an empty file list and a note is a refusal, not a schema error."""
+    if not isinstance(obj, dict):
+        return
+    normalized: dict[str, Any] = {}
+    for key, value in obj.items():
+        if not isinstance(key, str):
+            return
+        bare = key.strip()
+        if bare not in {"schema", "files", "note"} or bare in normalized:
+            return
+        normalized[bare] = value
+    if normalized.get("schema") != schema or "files" not in normalized:
+        return
+    files = normalized.get("files")
+    if not isinstance(files, list) or files:
+        return
+    note = normalized.get("note")
+    if isinstance(note, str):
+        shown = _bound_note(note)
+        if shown:
+            raise ProposalError("model_declined", f"the model declined the edit: {shown}", note=shown)
+    raise ProposalError("proposal_empty", "replacement lists no files")
+
+
+def _nearest_line(text: str, search: str) -> str:
+    import difflib
+    needle = search.strip()
+    if not needle:
+        return ""
+    best = ""
+    ratio = 0.0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        score = difflib.SequenceMatcher(None, needle[:200], stripped[:200]).ratio()
+        if score > ratio:
+            ratio = score
+            best = stripped[:120]
+    return best if ratio >= 0.45 else ""
+
+
+def _edit_error(code: str, path: str, index: int, count: int, text: str, search: str) -> None:
+    nearest = _nearest_line(text, search if isinstance(search, str) else "")
+    message = f"{path} edit {index}: search matched {count} times"
+    if nearest:
+        message += f"; nearest line: {nearest}"
+    extra: dict[str, Any] = {"path": path, "edit_index": index, "match_count": count}
+    if nearest:
+        extra["nearest_line"] = nearest
+    raise ProposalError(code, message, **extra)
+
+
+def _preserve_indent(text: str, search: str, replace: str) -> str:
+    """Keep the matched line's indent when the search starts at column 0 of that line."""
+    idx = text.find(search)
+    if idx < 0:
+        return replace
+    line_start = text.rfind("\n", 0, idx) + 1
+    if text[line_start:idx] != "":
+        return replace
+    line_end = text.find("\n", idx)
+    line = text[line_start: len(text) if line_end < 0 else line_end]
+    indent = line[: len(line) - len(line.lstrip(" \t"))]
+    if not indent:
+        return replace
+    parts = replace.split("\n")
+    fixed = []
+    for part in parts:
+        if part and not part.startswith(indent):
+            have = len(part) - len(part.lstrip(" \t"))
+            if have < len(indent) and indent.startswith(part[:have]):
+                part = indent + part[have:]
+        fixed.append(part)
+    return "\n".join(fixed)
+
+
+def _apply_edit(text: str, edit: dict, *, path: str, index: int) -> tuple[str, list[str]]:
     if not isinstance(edit, dict):
         raise ProposalError("proposal_wrong_schema", "an edit must be an object")
     has_search = "search" in edit
@@ -656,28 +747,32 @@ def _apply_edit(text: str, edit: dict) -> str:
     if has_search:
         search = edit.get("search")
         if not isinstance(search, str) or search == "":
-            raise ProposalError("edit_not_found", "search text is empty")
+            _edit_error("edit_not_found", path, index, 0, text, "")
         if _BAD.search(search) or "\r" in search:
             raise ProposalError("proposal_not_utf8", "search text is not plain UTF-8 text")
         count = text.count(search)
-        if count == 0:
-            raise ProposalError("edit_not_found", "search text is not in the file")
         if count != 1:
-            raise ProposalError("edit_ambiguous", "search text matches more than once")
-        return text.replace(search, replace, 1)
+            _edit_error("edit_not_found" if count == 0 else "edit_ambiguous", path, index, count, text, search)
+        replace = _preserve_indent(text, search, replace)
+        touched = [line.strip()[:80] for line in search.splitlines() if line.strip()]
+        touched.extend(line.strip()[:80] for line in replace.splitlines() if line.strip())
+        return text.replace(search, replace, 1), touched
     start, end = edit.get("start_line"), edit.get("end_line")
     if isinstance(start, bool) or isinstance(end, bool) or not isinstance(start, int) or not isinstance(end, int):
         raise ProposalError("proposal_wrong_schema", "line numbers must be integers")
     lines = text.splitlines(keepends=True)
     if not (1 <= start <= end <= len(lines)):
-        raise ProposalError("edit_not_found", "line range is outside the file")
+        _edit_error("edit_not_found", path, index, 0, text, "")
     if replace and not replace.endswith("\n") and end < len(lines):
         replace += "\n"
-    return "".join(lines[: start - 1] + [replace] + lines[end:])
+    touched = [line.strip()[:80] for line in lines[start - 1:end] if line.strip()]
+    touched.extend(line.strip()[:80] for line in replace.splitlines() if line.strip())
+    return "".join(lines[: start - 1] + [replace] + lines[end:]), touched
 
 
 def parse_edits(text: str, selection: list[str], bases: dict[str, str], *,
-                repairs: list[str] | None = None, missing: list[str] | None = None) -> dict[str, str]:
+                repairs: list[str] | None = None, missing: list[str] | None = None,
+                touched: list[str] | None = None) -> dict[str, str]:
     """Turn search/replace or line-range hunks into full file text.
 
     Each search is checked against the file after earlier edits in that file
@@ -686,8 +781,12 @@ def parse_edits(text: str, selection: list[str], bases: dict[str, str], *,
     """
     notes = repairs if repairs is not None else []
     obj = _decode_model_json(text, notes)
+    _maybe_decline(obj, EDIT_SCHEMA)
     if isinstance(obj, dict):
         obj = _rewrite_keys(obj, _ROOT_KEYS, notes)
+        if isinstance(obj, dict) and isinstance(obj.get("files"), list) and obj["files"]:
+            obj = {key: value for key, value in obj.items()
+                   if not (isinstance(key, str) and key.strip() == "note")}
     if not isinstance(obj, dict) or set(obj) != {"schema", "files"} or obj.get("schema") != EDIT_SCHEMA:
         raise ProposalError("proposal_wrong_schema", f"edit schema must be {EDIT_SCHEMA}")
     rows = obj.get("files")
@@ -707,10 +806,14 @@ def parse_edits(text: str, selection: list[str], bases: dict[str, str], *,
         if not isinstance(edits, list) or not edits:
             raise ProposalError("proposal_empty", "a file has no edits")
         text_now = bases.get(path, "")
-        for edit in edits:
+        for number, edit in enumerate(edits, start=1):
             if isinstance(edit, dict):
                 edit = _rewrite_keys(edit, frozenset({"search", "replace", "start_line", "end_line"}), notes)
-            text_now = _apply_edit(text_now, edit)
+            text_now, lines = _apply_edit(text_now, edit, path=path, index=number)
+            if touched is not None:
+                for line in lines:
+                    if line and line not in touched and len(touched) < 32:
+                        touched.append(line)
         if len(text_now.encode()) > ASK_MAX_PROMPT_BYTES:
             raise ProposalError("proposal_oversize", "proposed content exceeds the file budget")
         found[path] = text_now

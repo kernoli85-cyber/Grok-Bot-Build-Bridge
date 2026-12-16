@@ -453,6 +453,14 @@ TASK_OPEN_PREAMBLE = (
 )
 
 
+def _context_fields(exc: ContextError) -> dict[str, Any]:
+    extra = {key: value for key, value in (exc.info or {}).items() if isinstance(value, int)}
+    if exc.code == "context_too_large":
+        extra["hint"] = ("The packed prompt is over the budget. Split the selection, "
+                         "or use edit_mode hunk with fewer context files.")
+    return extra
+
+
 def _pack(source: str, files: list[str], question: str, key: bytes, *, task_open: bool = False):
     from .context_cli import _stage_and_pack
     from .snapshot_posix import SnapshotError
@@ -462,7 +470,7 @@ def _pack(source: str, files: list[str], question: str, key: bytes, *, task_open
             preamble=TASK_OPEN_PREAMBLE if task_open else None,
             question_label="GOAL" if task_open else "QUESTION")
     except ContextError as exc:
-        raise CollabError(exc.code, exc.message) from None
+        raise CollabError(exc.code, exc.message, **_context_fields(exc)) from None
     except SnapshotError as exc:
         raise CollabError(exc.code, exc.message) from None
     except OSError:
@@ -848,12 +856,14 @@ def _complete_propose(doc: dict, text: str, session: str | None, res: dict, stat
     model_files = list(files) + list(create)
     repairs: list[str] = []
     missing: list[str] = []
+    touched: list[str] = []
     proposed: dict[str, str] = {}
     doc.pop("turn_state", None)
     if model_files:
         try:
             if edit_mode == "hunk":
-                proposed = parse_edits(text, model_files, bases, repairs=repairs, missing=missing)
+                proposed = parse_edits(text, model_files, bases, repairs=repairs, missing=missing,
+                                       touched=touched)
             else:
                 proposed = parse_proposal(
                     text, model_files, fmt=fmt, nonce="", repairs=repairs, missing=missing,
@@ -907,6 +917,7 @@ def _complete_propose(doc: dict, text: str, session: str | None, res: dict, stat
             "bases": {path: bases.get(path, "") for path in model_files},
             "proposed": {path: proposed[path] for path in model_files},
             "instruction": instruction, "edit_mode": edit_mode,
+            "touched_lines": touched[:32],
         }
         doc["proposal"] = saved
         doc["phase"] = "proposal_ready"
@@ -1008,7 +1019,12 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     create = _rel_list(obj.get("create"), "create") if "create" in obj else []
     delete = _rel_list(obj.get("delete"), "delete") if "delete" in obj else []
     if len(files) + len(create) > FILES_MAX or not (files or create or delete):
-        raise CollabError("field_invalid", f"propose covers 1..{FILES_MAX} edit, create, or delete paths")
+        hint = None
+        if len(files) > FILES_MAX:
+            hint = ("This task lists more than 4 files. Pass files with at most 4 paths. "
+                    "Small local models should be asked for at most 2.")
+        raise CollabError("field_invalid", f"propose covers 1..{FILES_MAX} edit, create, or delete paths",
+                          hint=hint)
     if set(files) & set(create) or set(create) & set(delete) or set(files) & set(delete):
         raise CollabError("field_invalid", "edit, create, and delete paths must be distinct")
     for rel in create:
@@ -1046,7 +1062,9 @@ def task_propose(obj: dict) -> tuple[dict, int]:
                 doc["source"], files, instruction, key, fmt, create=create,
                 extra_note="\n".join(notes), context=list(doc.get("context_files") or []),
                 edit_mode=edit_mode)
-        except (ContextError, SnapshotError) as exc:
+        except ContextError as exc:
+            raise CollabError(exc.code, exc.message, **_context_fields(exc)) from None
+        except SnapshotError as exc:
             raise CollabError(exc.code, exc.message) from None
         except OSError:
             raise CollabError("io_error", "unexpected OSError (details withheld: may contain paths)") from None
@@ -1115,6 +1133,11 @@ def task_apply(obj: dict) -> tuple[dict, int]:
         body["preview_warnings"] = _content_warnings(saved, doc.get("source"))
     if body.get("applied") and obj.get("confirm_apply"):
         from .session_watch import append_event
+        selected = list(doc.get("files") or [])
+        for path in body.get("files_created") or []:
+            if isinstance(path, str) and path not in selected:
+                selected.append(path)
+        doc["files"] = selected
         doc["phase"] = "applied"
         doc["proposal"] = None
         _write_task(doc)
@@ -1162,12 +1185,23 @@ def _store_check_python(python: str) -> None:
     os.chmod(path, 0o600)
 
 
-def _lost_defs(old: str, new: str) -> list[str]:
+def _defined_names(text: str) -> set[str]:
+    """Names a file defines, including common JavaScript and Python assignments."""
     import re
-    pattern = re.compile(r"^(?:def |class |function |export function |export const )(\w+)", re.M)
-    before = set(pattern.findall(old))
-    after = set(pattern.findall(new))
-    return sorted(before - after)
+    found: set[str] = set()
+    patterns = (
+        r"^(?:def |class |function |export function |export const )([A-Za-z_]\w*)",
+        r"^[ \t]*(?:export[ \t]+)?(?:var|let|const)[ \t]+([A-Za-z_$][\w$]*)[ \t]*=(?!=)",
+        r"^([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(?!=)",
+        r"^[ \t]*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+)[ \t]*=(?!=)",
+    )
+    for pattern in patterns:
+        found.update(re.findall(pattern, text, re.M))
+    return found
+
+
+def _lost_defs(old: str, new: str) -> list[str]:
+    return sorted(_defined_names(old) - _defined_names(new))
 
 
 def _html_attrs(text: str, tag: str, attr: str) -> set[str]:
@@ -1318,23 +1352,61 @@ def _reference_warnings(saved: dict, source: str) -> list[str]:
     return warnings
 
 
+def _whitespace_warnings(saved: dict) -> list[str]:
+    """Hunk mode: whitespace-only edits on lines the hunks did not touch."""
+    import difflib
+    if saved.get("edit_mode") != "hunk":
+        return []
+    touched = {item.strip() for item in (saved.get("touched_lines") or []) if isinstance(item, str)}
+    warnings = []
+    bases = saved.get("bases") or {}
+    proposed = saved.get("proposed") or {}
+    for path, new in proposed.items():
+        old = bases.get(path, "")
+        if not isinstance(old, str) or not isinstance(new, str) or old == new:
+            continue
+        ranges = []
+        old_lines = old.splitlines()
+        new_lines = new.splitlines()
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=old_lines, b=new_lines).get_opcodes():
+            if tag == "equal":
+                continue
+            left = old_lines[i1:i2]
+            right = new_lines[j1:j2]
+            if not left or not right or len(left) != len(right):
+                continue
+            if any(a != b and a.strip() == b.strip() and a.strip() not in touched for a, b in zip(left, right)):
+                ranges.append(f"L{i1 + 1}" if i2 <= i1 + 1 else f"L{i1 + 1}-L{i2}")
+            if len(ranges) >= 4:
+                break
+        if ranges:
+            warnings.append(f"{path} changes only whitespace outside the edits: {', '.join(ranges)}")
+    return warnings
+
+
 def _content_warnings(saved: dict, source: str | None = None) -> list[str]:
     warnings = _shrink_warnings(saved)
     warnings.extend(_scope_warnings(saved))
+    warnings.extend(_whitespace_warnings(saved))
     if source:
         warnings.extend(_reference_warnings(saved, source))
     return warnings
 
 
-def _syntax_location(err: str) -> tuple[int | None, int | None]:
+def _syntax_location(err: str, filename: str = "") -> tuple[int | None, int | None]:
+    """Line and column for the checked file, not a runtime frame such as loader:1713:18."""
     import re
     line = col = None
-    match = re.search(r":(\d+):(\d+)", err)
-    if match:
-        return int(match.group(1)), int(match.group(2))
-    match = re.search(r"line (\d+)", err)
-    if match:
-        line = int(match.group(1))
+    if filename:
+        match = re.search(re.escape(filename) + r":(\d+)(?::(\d+))?", err)
+        if match:
+            line = int(match.group(1))
+            if match.group(2):
+                col = int(match.group(2))
+    if line is None:
+        match = re.search(r"line (\d+)", err)
+        if match:
+            line = int(match.group(1))
     for row in err.splitlines():
         if "^" in row and set(row.strip()) <= {"^"}:
             col = row.index("^") + 1
@@ -1377,7 +1449,7 @@ def _syntax_warning(path: str, text: str) -> str | None:
     if proc.returncode == 0:
         return None
     err = (proc.stderr or proc.stdout or "").replace(name or "", path)
-    line, col = _syntax_location(err)
+    line, col = _syntax_location(err, path)
     where = path
     if line:
         where += f":{line}"
@@ -1775,6 +1847,42 @@ def run_selftest() -> dict[str, Any]:
         mark("preview_shrink", code == 0 and "shrinks" in joined)
         mark("preview_dropped_def", code == 0 and "keep" in joined)
         mark("preview_syntax", code == 0 and "app.py:" in joined and "syntax error" in joined)
+        from .proposal import parse_edits
+        indented = "    return 1\n"
+        hunk_text = json.dumps({
+            "schema": "gbbb.file_edits/v1",
+            "files": [{"path": "app.py", "edits": [{"search": "    return 1", "replace": "return 2"}]}],
+        })
+        edited = parse_edits(hunk_text, ["app.py"], {"app.py": "def keep():\n" + indented})
+        mark("hunk_keeps_indent", edited["app.py"].splitlines()[-1] == "    return 2")
+        page = '<script src="a.js"></script>\n<script src="b.js"></script>\n<div id="map"></div>\n'
+        sim = os.path.join(source, "sim.js")
+        with open(sim, "w", encoding="utf-8") as handle:
+            handle.write("Iso.maxLevel(4);\n")
+        os.chmod(sim, 0o644)
+        html = os.path.join(source, "page.html")
+        with open(html, "w", encoding="utf-8") as handle:
+            handle.write(page)
+        os.chmod(html, 0o644)
+        extra = _preview_warnings({
+            "instruction": "Change the title",
+            "bases": {
+                "page.html": page,
+                "iso.js": "Iso.maxLevel = function () {}\n",
+            },
+            "proposed": {
+                "page.html": "<div></div>\n",
+                "iso.js": "Iso.maxLvl = function () {}\n",
+            },
+        }, source)
+        extra_text = "\n".join(extra)
+        mark("html_dropped_ref", "drops script src:" in extra_text and "a.js" in extra_text
+             and "b.js" in extra_text and "drops element ids: map" in extra_text)
+        mark("cross_file_ref", "Iso.maxLevel" in extra_text and "sim.js" in extra_text)
+        line, col = _syntax_location(
+            "app.js:2\n}\n^\nSyntaxError\n    at wrapSafe (node:internal/modules/cjs/loader:1713:18)\n",
+            "app.js")
+        mark("syntax_ignores_node_loader", line == 2 and col == 1)
         os.unlink(link)
         os.symlink(bins[1], link)
         moved = False
@@ -1910,6 +2018,39 @@ def _pytest_report(python: str) -> dict[str, Any]:
     return report
 
 
+def cleanup_orphan_spools() -> dict[str, int]:
+    """Delete spool files that are not an in-progress turn. No model call and no project writes."""
+    from .state.paths import user_state_root
+    root = user_state_root() / "task-spool"
+    removed = 0
+    kept = 0
+    if not root.is_dir() or root.is_symlink():
+        return {"removed": 0, "kept": 0}
+    for path in list(root.iterdir()):
+        if path.is_symlink() or not path.is_file():
+            continue
+        task_id = path.name.split(".", 1)[0]
+        if not _TASK_RE.fullmatch(task_id):
+            continue
+        if path.name not in {f"{task_id}.out", f"{task_id}.err", f"{task_id}.out.err"}:
+            continue
+        running = False
+        try:
+            state = _read_task(task_id).get("turn_state")
+            running = isinstance(state, dict) and state.get("status") == "running"
+        except CollabError:
+            running = False
+        if running:
+            kept += 1
+            continue
+        try:
+            os.unlink(path)
+            removed += 1
+        except OSError:
+            continue
+    return {"removed": removed, "kept": kept}
+
+
 def run_setup(*, live: bool = False, save: bool = False, desired: str | None = None,
               default_backend: str | None = None, overwrite: bool = False,
               probe_alias_name: str | None = None, probe_executable: str | None = None,
@@ -1951,6 +2092,7 @@ def run_setup(*, live: bool = False, save: bool = False, desired: str | None = N
         "model_aliases_verified": False,
         "grok_config": "not read and not written",
         "pytest": body_pytest,
+        "orphan_spools": cleanup_orphan_spools(),
         "preferences_present": default_preferences_path().is_file(),
         "doctor_summary": {c["id"]: c["status"] for c in doctor["checks"]},
         "saved": False,

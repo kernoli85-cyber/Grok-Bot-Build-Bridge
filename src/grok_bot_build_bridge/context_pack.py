@@ -5,7 +5,7 @@ selected text is embedded in the --single prompt. It cannot "read the snapshot";
 the bytes packed here.
 
 Design limits (see docs/CONTEXT_ASK.md):
-- the snapshot may hold up to 2 MiB, but the prompt is capped at 8 KiB (ASK_MAX_PROMPT_BYTES).
+- the snapshot may hold up to 2 MiB, but the prompt is capped at 16 KiB (ASK_MAX_PROMPT_BYTES).
   An over-budget selection is refused with the needed size; nothing is truncated silently.
 - only a COMPLETE, private (0700, own uid) snapshot dir is accepted; files must be regular,
   single-link, own-uid, opened with O_NOFOLLOW below the files/ dir.

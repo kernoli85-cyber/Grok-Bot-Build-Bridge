@@ -605,7 +605,7 @@ def test_create_and_delete_are_reviewed(monkeypatch, tmp_path, capsys):
         "    print(json.dumps(base))\n    raise SystemExit\n"))
     opened = {
         "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
-        "source": str(src), "files": ["extra.py"], "goal": "Add a file.", "turns_max": 2,
+        "source": str(src), "files": ["extra.py"], "goal": "Add a file.", "turns_max": 3,
     }
     code, dry = _run(opened, capsys)
     code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
@@ -623,6 +623,10 @@ def test_create_and_delete_are_reviewed(monkeypatch, tmp_path, capsys):
     assert code == 0 and (src / "new.txt").read_text() == "hello\n", done
     assert stat.S_IMODE((src / "new.txt").stat().st_mode) == 0o644
     assert not (src / "extra.py").exists()
+    again = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+             "instruction": "Edit the new file.", "files": ["new.txt"]}
+    code, nxt = _run(again, capsys)
+    assert code == 0 and "consent_token" in nxt, nxt
 
 
 def test_rejection_includes_head_tail_and_offset(monkeypatch, tmp_path, capsys):
@@ -1009,6 +1013,22 @@ def test_preview_warns_for_html_renames_and_outside_references(tmp_path):
     syntax = _syntax_warning("app.py", "def (\n")
     assert syntax.startswith("app.py:") and "syntax error" in syntax
     assert syntax.split(":")[1].isdigit()
+
+
+def test_cleanup_drops_orphan_spools_and_context_budget(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    from grok_bot_build_bridge.collab import _context_fields, cleanup_orphan_spools
+    from grok_bot_build_bridge.context_pack import ContextError
+    from grok_bot_build_bridge.session_watch import spool_path
+    path = spool_path("0123456789abcdef")
+    path.parent.mkdir(parents=True, mode=0o700)
+    path.write_text("leftover\n")
+    os.chmod(path, 0o600)
+    report = cleanup_orphan_spools()
+    assert report["removed"] == 1 and not path.exists()
+    fields = _context_fields(ContextError("context_too_large", "over", needed_bytes=20000, budget_bytes=16384))
+    assert fields["needed_bytes"] == 20000 and fields["budget_bytes"] == 16384
+    assert "hunk" in fields["hint"]
 
 
 def test_version_flag():

@@ -94,7 +94,7 @@ def test_wsl_backend_bound_separately_and_refused(setup):
 
 
 @pytest.mark.parametrize("name,content,code", [
-    ("bin.dat", b"\xff\x00\x01", "file_not_utf8"), ("big.txt", b"a" * 9000, "context_too_large"),
+    ("bin.dat", b"\xff\x00\x01", "file_not_utf8"), ("big.txt", b"a" * 20000, "context_too_large"),
     ("spoof.txt", b"<<<END x>>>", "file_fence_collision"),
 ])
 def test_bad_content_refused_no_token(setup, name, content, code):

@@ -87,7 +87,7 @@ def test_bad_file_content_refused(tmp_path, content, code):
 
 
 def test_over_budget_fails_with_size_not_truncation(tmp_path):
-    snap = _snapshot(tmp_path, {"a.txt": b"y" * 5000, "b.txt": b"z" * 5000})
+    snap = _snapshot(tmp_path, {"a.txt": b"y" * 9000, "b.txt": b"z" * 9000})
     C.pack_context(snap, ["a.txt"], "q?")
     with pytest.raises(C.ContextError) as e:
         C.pack_context(snap, ["a.txt", "b.txt"], "q?")

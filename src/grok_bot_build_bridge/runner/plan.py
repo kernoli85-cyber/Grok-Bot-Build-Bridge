@@ -462,7 +462,7 @@ def build_wsl_grok_smoke_plan(
 # Therefore the prompt is passed as the argv value of `--single`. It IS visible in
 # process listings (Windows wsl.exe command line, Linux /proc/<pid>/cmdline) while
 # the call runs. Preview redaction only hides it from bridge output, not the OS.
-ASK_MAX_PROMPT_BYTES = 8 * 1024          # far below the 32767-char Windows cmdline limit
+ASK_MAX_PROMPT_BYTES = 16 * 1024         # still under the 32767-char Windows cmdline limit
 ASK_MAX_TURNS_LIMIT = 10
 ASK_MAX_TIMEOUT_SEC = 600.0
 ASK_LOCAL_MAX_TIMEOUT_SEC = 1800.0  # only for owner-registered custom_local aliases

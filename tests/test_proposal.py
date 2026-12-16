@@ -25,7 +25,7 @@ def test_rejects_malformed_schema_chatter_and_duplicate_json():
         ("", "proposal_empty"),
         (_obj([{"path": "other.txt", "content": "x\n"}]), "proposal_wrong_path"),
         (_obj([{"path": "../a.txt", "content": "x\n"}]), "proposal_wrong_path"),
-        (_obj([{"path": "notes/a.txt", "content": "x" * 9000}]), "proposal_oversize"),
+        (_obj([{"path": "notes/a.txt", "content": "x" * 20000}]), "proposal_oversize"),
         (_obj([{"path": "notes/a.txt", "content": "a\u202eb"}]), "proposal_not_utf8"),
     ]
     for text, code in cases:
@@ -108,6 +108,33 @@ def test_hunk_search_must_match_once_and_partial_is_optional():
     skipped: list[str] = []
     found = parse_replacements(one, ["notes/a.txt", "other.txt"], missing=skipped)
     assert found == {"notes/a.txt": "next\n"} and skipped == ["other.txt"]
+
+
+def test_model_declined_note_and_edit_diagnostics():
+    from grok_bot_build_bridge.proposal import parse_edits
+    refused = json.dumps({
+        "schema": "gbbb.file_replacements/v1", "files": [], "note": "I cannot change that.",
+    })
+    with pytest.raises(ProposalError) as declined:
+        parse_replacements(refused, SEL)
+    assert declined.value.code == "model_declined"
+    assert declined.value.extra["note"] == "I cannot change that."
+    base = "    alpha\n    return a - b\n"
+    missing = json.dumps({
+        "schema": "gbbb.file_edits/v1",
+        "files": [{"path": "notes/a.txt", "edits": [{"search": "return a + b", "replace": "x"}]}],
+    })
+    with pytest.raises(ProposalError) as err:
+        parse_edits(missing, ["notes/a.txt"], {"notes/a.txt": base})
+    assert err.value.code == "edit_not_found"
+    assert err.value.extra["path"] == "notes/a.txt" and err.value.extra["edit_index"] == 1
+    assert err.value.extra["match_count"] == 0
+    assert "return a - b" in err.value.extra["nearest_line"]
+    kept = parse_edits(json.dumps({
+        "schema": "gbbb.file_edits/v1",
+        "files": [{"path": "notes/a.txt", "edits": [{"search": "    return a - b", "replace": "return a + b"}]}],
+    }), ["notes/a.txt"], {"notes/a.txt": base})
+    assert kept["notes/a.txt"].splitlines()[-1] == "    return a + b"
 
 
 def test_identical_content_parses():

@@ -106,7 +106,7 @@ def test_no_change_and_rejected_text_leave_bytes(monkeypatch, tmp_path, capsys):
         (_replacement("beta\n") + _replacement("beta\n"), "proposal_duplicate_json"),
         (_replacement_other(), "proposal_wrong_path"),
         ("", "proposal_empty"),
-        (_replacement("x" * 9000), "proposal_oversize"),
+        (_replacement("x" * 20000), "proposal_oversize"),
     ):
         dummy2 = _dummy(tmp_path / error, text)
         src2, path2 = _source(tmp_path / error)

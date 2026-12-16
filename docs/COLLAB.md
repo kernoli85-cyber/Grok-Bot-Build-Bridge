@@ -1,4 +1,4 @@
-# Task collaboration (0.44.0)
+# Task collaboration (0.45.0)
 
 `invoke` can carry a short coding task across more than one call. Each call is one JSON object on stdin and one JSON object on stdout. A long task is `task-open`, then `task-status` / `task-continue` / `task-propose` / `task-apply` / `task-check`. Nothing here opens a port or edits Grok's configuration. Install and the setup report are in `docs/SETUP.md`.
 
@@ -87,7 +87,13 @@ Grok's stdout for a task turn is the spool file itself, so the bytes remain when
 
 `edit_mode` `hunk` asks for search/replace or line-range edits instead of a whole file. Each `search` must match the file exactly once. That is the mode to use for a small fix. `full` remains the default and still returns whole files. Its preview warns when an identifier is renamed to a near-match the instruction does not name, and when changed lines do not contain an identifier the instruction names. For a small local model, ask for at most 2 files in one proposal. If the reply includes only some of them, the proposal is saved for those files, `missing_files` lists the rest, and the call does not fail.
 
-Preview also treats a removed `<script src>`, `<link href>`, or element `id` as a dropped definition, and warns when a dropped name is still referenced in another project text file. A syntax warning is `path:line:column: syntax error`.
+Preview also treats a removed `<script src>`, `<link href>`, or element `id` as a dropped definition, and warns when a dropped name is still referenced in another project text file. A syntax warning is `path:line:column: syntax error`. The line comes from the checked file, not from a Node loader frame. The column comes from the caret line.
+
+Dropped names include `X.y = function`, `X.y = (…) =>`, `var`/`let`/`const` bindings, `obj.method =`, and a Python assignment at the start of a line. A file created by `create` is added to the task selection after a confirmed apply, so a later proposal can edit it. An empty `files` list with the right schema and a `note` is `model_declined` and includes that note.
+
+In hunk mode, a search that starts at column 0 keeps that line's indentation on the replacement. Whitespace-only changes to lines the hunks did not touch are a preview warning. `edit_not_found` and `edit_ambiguous` name the file, the edit index, the match count, and a short nearest line.
+
+`context_too_large` includes `needed_bytes`, `budget_bytes`, and a hint to split the selection or use hunk mode with fewer context files. The prompt budget is 16 KiB. `cleanup`, and `setup`, delete spool files that are not an in-progress turn. `grok-bot-build-bridge selftest` also checks hunk indentation, HTML drops, and a cross-file reference.
 
 `task-propose` may set `create` to relative paths that do not exist and `delete` to existing files. Both are in the reviewed preview. Confirm creates a mode `0644` file or unlinks the named file. The set is not atomic. `files` may be `[]` when the call only creates or deletes.
 

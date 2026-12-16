@@ -22,7 +22,7 @@ APPLY_MAX_ENVELOPE_BYTES = 64 * 1024
 _OPS = frozenset({
     "ask", "ask-context", "propose", "apply",
     "task-open", "task-status", "task-continue", "task-propose", "task-apply", "task-check",
-    "task-close", "task-list", "task-adopt", "task-repin", "task-recover",
+    "task-close", "task-list", "task-adopt", "task-repin", "task-recover", "cleanup",
 })
 _COMMON = frozenset({
     "schema", "op", "executable", "model", "timeout_sec", "max_turns",
@@ -42,6 +42,7 @@ _TASK_OPEN = _COMMON | {"source", "files", "goal", "show_report", "turns_max", "
                          "workdir", "adopt_session", "context_files"}
 _TASK_STATUS = frozenset({"schema", "op", "task_id"})
 _TASK_LIST = frozenset({"schema", "op"})
+_CLEANUP = frozenset({"schema", "op"})
 _TASK_ADOPT = frozenset({"schema", "op", "task_id", "session_id", "execute", "confirm_send"})
 _TASK_REPIN = frozenset({"schema", "op", "task_id", "executable", "execute", "confirm_send"})
 _TASK_RECOVER = frozenset({"schema", "op", "task_id", "execute", "confirm_send"})
@@ -59,9 +60,21 @@ _EXE_BAD = set(";&|$`<>(){}[]!*?~#\\\"'\n\r\t ")
 
 
 class InvokeError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, **extra: Any):
         super().__init__(message)
-        self.code, self.message = code, message
+        self.code, self.message, self.extra = code, message, extra
+
+
+def _fail(exc: InvokeError) -> int:
+    return _err(exc.code, exc.message, **(exc.extra or {}))
+
+
+def _context_fail(exc: Any) -> InvokeError:
+    extra = {key: value for key, value in (getattr(exc, "info", None) or {}).items() if isinstance(value, int)}
+    if getattr(exc, "code", "") == "context_too_large":
+        extra["hint"] = ("The packed prompt is over the budget. Split the selection, "
+                         "or use edit_mode hunk with fewer context files.")
+    return InvokeError(exc.code, exc.message, **extra)
 
 
 def _out(obj: dict, code: int) -> int:
@@ -117,7 +130,7 @@ def parse_envelope(raw: bytes) -> dict:
         "task-open": _TASK_OPEN, "task-status": _TASK_STATUS, "task-continue": _TASK_CONTINUE,
         "task-propose": _TASK_PROPOSE, "task-apply": _TASK_APPLY, "task-check": _TASK_CHECK,
         "task-close": _TASK_CLOSE, "task-list": _TASK_LIST, "task-adopt": _TASK_ADOPT,
-        "task-repin": _TASK_REPIN, "task-recover": _TASK_RECOVER,
+        "task-repin": _TASK_REPIN, "task-recover": _TASK_RECOVER, "cleanup": _CLEANUP,
     }[op]
     if set(obj) - allowed:
         raise InvokeError("schema_invalid", "envelope has unknown fields")
@@ -318,7 +331,7 @@ def _prepare(obj: dict, checked: dict) -> dict:
             packed, texts, skipped = stage_proposal(
                 source, list(files), instruction, key, checked["replacement_format"])
         except ContextError as exc:
-            raise InvokeError(exc.code, exc.message) from None
+            raise _context_fail(exc) from None
         except SnapshotError as exc:
             raise InvokeError(exc.code, exc.message) from None
         except OSError:
@@ -339,7 +352,7 @@ def _prepare(obj: dict, checked: dict) -> dict:
         try:
             packed, rep = _stage_and_pack(source, list(files), question, key)
         except ContextError as exc:
-            raise InvokeError(exc.code, exc.message) from None
+            raise _context_fail(exc) from None
         except SnapshotError as exc:
             raise InvokeError(exc.code, exc.message) from None
         except OSError:
@@ -400,7 +413,7 @@ def _apply_invoke(obj: dict) -> int:
     except ApplyError as exc:
         return _err(exc.code, exc.message)
     except ContextError as exc:
-        return _err(exc.code, exc.message)
+        return _fail(_context_fail(exc))
     except OSError:
         return _err("io_error", "unexpected OSError (details withheld: may contain paths)")
     body["writes"] = {"consent_key_created": created, "db": False, "outbox": False, "proposal_saved": False}
@@ -410,9 +423,9 @@ def _apply_invoke(obj: dict) -> int:
 def run_invoke(raw: bytes) -> int:
     try:
         obj = parse_envelope(raw)
-        checked = None if obj["op"] == "apply" or str(obj["op"]).startswith("task-") else _checked(obj)
+        checked = None if obj["op"] in {"apply", "cleanup"} or str(obj["op"]).startswith("task-") else _checked(obj)
     except InvokeError as exc:
-        return _err(exc.code, exc.message)
+        return _fail(exc)
     if os.name != "posix" or sys.platform == "win32":
         return _err("posix_only",
                     "invoke runs inside POSIX (for example WSL); Windows does not read sources or start a listener")
@@ -420,7 +433,12 @@ def run_invoke(raw: bytes) -> int:
         try:
             return _apply_invoke(obj)
         except InvokeError as exc:
-            return _err(exc.code, exc.message)
+            return _fail(exc)
+    if obj["op"] == "cleanup":
+        from .collab import cleanup_orphan_spools
+        body = {"schema": SCHEMA, "op": "cleanup", "model_call": False, "source_writes": False}
+        body.update(cleanup_orphan_spools())
+        return _out(body, 0)
     if str(obj["op"]).startswith("task-"):
         from .collab import CollabError, run_task
         try:
@@ -428,12 +446,12 @@ def run_invoke(raw: bytes) -> int:
         except CollabError as exc:
             return _err(exc.code, exc.message, **(getattr(exc, "extra", None) or {}))
         except InvokeError as exc:
-            return _err(exc.code, exc.message)
+            return _fail(exc)
         return _out(body, code)
     try:
         info = _prepare(obj, checked)
     except InvokeError as exc:
-        return _err(exc.code, exc.message)
+        return _fail(exc)
     if not checked["execute"]:
         body: dict[str, Any] = {
             "schema": SCHEMA, "mode": "dry_run", "op": obj["op"], "model_call": False, "network": False,

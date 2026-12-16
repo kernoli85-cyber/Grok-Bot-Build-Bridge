@@ -306,6 +306,15 @@ def cmd_repo_plan(args: argparse.Namespace) -> int:
     return 0 if plan["status"] in {"planned", "partial"} else 2
 
 
+def cmd_cleanup(_args: argparse.Namespace) -> int:
+    from .collab import cleanup_orphan_spools
+    report = cleanup_orphan_spools()
+    json.dump({"schema": "gbbb.cleanup/v1", "model_call": False, "source_writes": False, **report},
+              sys.stdout, indent=2, sort_keys=True)
+    sys.stdout.write("\n")
+    return 0
+
+
 def cmd_selftest(_args: argparse.Namespace) -> int:
     from .collab import format_selftest, run_selftest
     report = run_selftest()
@@ -1496,6 +1505,10 @@ def build_parser() -> argparse.ArgumentParser:
         "selftest",
         help="Model-free checks for preview warnings and task-repin. Does not call Grok",
     ).set_defaults(func=cmd_selftest)
+    sub.add_parser(
+        "cleanup",
+        help="Delete spool files that are not an in-progress turn. Does not call Grok",
+    ).set_defaults(func=cmd_cleanup)
     p_watch = sub.add_parser("watch", help="Print the task event log. Does not call Grok")
     p_watch.add_argument("task_id")
     p_watch.add_argument("--follow", action="store_true", help="Keep printing new events")
