@@ -52,9 +52,9 @@ PREAMBLE = (
 
 
 class ProposalError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, **extra: Any):
         super().__init__(message)
-        self.code, self.message = code, message
+        self.code, self.message, self.extra = code, message, extra
 
 
 def _no_dupes(pairs: list[tuple[str, Any]]) -> dict:
@@ -150,12 +150,16 @@ def _literal_preamble(nonce: str, selection: list[str]) -> str:
 
 
 def pack_proposal(snapshot_dir: str, selections: list[str], instruction: str, *,
-                  consent_key: bytes, fmt: str = "json-v1") -> tuple[PackedContext, list[tuple[str, str]]]:
+                  consent_key: bytes, fmt: str = "json-v1", extra_note: str = ""
+                  ) -> tuple[PackedContext, list[tuple[str, str]]]:
     if fmt not in FORMATS:
         raise ContextError("instruction_invalid", "replacement format must be json-v1, literal-v1, or native-schema-v1")
     note = (instruction or "").strip()
     if not note or len(note.encode()) > MAX_QUESTION_BYTES or _BAD.search(note) or _FENCE.search(note):
-        raise ContextError("instruction_invalid", f"instruction must be 1..{MAX_QUESTION_BYTES} bytes of plain text")
+        raise ContextError("instruction_invalid",
+                           f"instruction must be 1..{MAX_QUESTION_BYTES} bytes of plain text")
+    if extra_note:
+        note = note + "\n" + extra_note
     texts = _load_texts(snapshot_dir, selections)
     nonce = proposal_nonce(consent_key, texts, note)
     blocks: list[str] = []
@@ -186,18 +190,34 @@ def pack_proposal(snapshot_dir: str, selections: list[str], instruction: str, *,
     return packed, texts
 
 
+def _context_note(source: str, paths: list[str]) -> str:
+    if not paths:
+        return ""
+    from . import snapshot_posix as S
+    rep = S.read_selection(source, list(paths))
+    blocks = ["Read-only context. Do not return these paths."]
+    for rel, data in rep.files:
+        text = data.decode("utf-8", errors="replace")[:2000]
+        blocks.append(f"READ-ONLY {rel}:\n{text}")
+    return "\n".join(blocks)
+
+
 def stage_proposal(source: str, files: list[str], instruction: str, key: bytes, fmt: str = "json-v1",
-                   create: list[str] | None = None):
+                   create: list[str] | None = None, extra_note: str = "",
+                   context: list[str] | None = None):
     """Read the selection through the snapshot pipe and pack a proposal prompt.
 
     ``create`` paths are not on disk. They are packed as empty files. The source
-    tree is not modified.
+    tree is not modified. ``extra_note`` is bridge text and is not counted against
+    the user instruction limit.
     """
     from . import snapshot_posix as S
     created = list(create or [])
-    note = instruction
+    extra = extra_note
     if created:
-        note = instruction + "\nNew paths have empty text. Return the full file text for each one."
+        extra = (extra + "\n" if extra else "") + (
+            "These paths are new. They have no content yet. Write the entire file as content. "
+            "Do not say you cannot read the file.")
     staging = tempfile.mkdtemp(prefix="gbbb-ctx-stage-")
     try:
         os.chmod(staging, 0o700)
@@ -244,7 +264,11 @@ def stage_proposal(source: str, files: list[str], instruction: str, key: bytes, 
                 os.makedirs(parent, mode=0o700, exist_ok=True)
             fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             os.close(fd)
-        packed, texts = pack_proposal(snapshot_dir, list(files) + created, note, consent_key=key, fmt=fmt)
+        context_note = _context_note(source, list(context or []))
+        if context_note:
+            extra = (extra + "\n" if extra else "") + context_note
+        packed, texts = pack_proposal(snapshot_dir, list(files) + created, instruction,
+                                      consent_key=key, fmt=fmt, extra_note=extra)
         return packed, texts, skipped
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -353,10 +377,17 @@ def parse_replacements(text: str, selection: list[str]) -> dict[str, str]:
         raise ProposalError("proposal_empty", "model text is empty")
     stripped = text.strip()
     if "```" in stripped or "<<<" in stripped:
-        raise ProposalError("proposal_chatter", "model text contains a fence or extra wrapping")
+        mark = stripped.find("```")
+        if mark < 0:
+            mark = stripped.find("<<<")
+        raise ProposalError("proposal_chatter", "model text contains a fence or extra wrapping",
+                            parse_offset=mark, parse_reason="fence")
     decoder = json.JSONDecoder(object_pairs_hook=_no_dupes)
     try:
         obj, end = decoder.raw_decode(stripped)
+    except json.JSONDecodeError as exc:
+        raise ProposalError("proposal_malformed", "model text is not one JSON object",
+                            parse_offset=exc.pos, parse_reason=_json_reason(exc)) from None
     except (ValueError, RecursionError):
         raise ProposalError("proposal_malformed", "model text is not one JSON object") from None
     if stripped[end:].strip():

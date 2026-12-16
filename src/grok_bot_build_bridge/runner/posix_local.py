@@ -130,7 +130,7 @@ def _minimal_env() -> dict[str, str]:
     return env
 
 
-def _reader(stream, cap: int, sink: list, flag: list, done: threading.Event) -> None:
+def _reader(stream, cap: int, sink: list, flag: list, done: threading.Event, spool=None) -> None:
     total = 0
     try:
         while True:
@@ -138,11 +138,16 @@ def _reader(stream, cap: int, sink: list, flag: list, done: threading.Event) -> 
             if not chunk:
                 break
             if total + len(chunk) > cap:
-                sink.append(chunk[: cap - total])
+                chunk = chunk[: cap - total]
+                sink.append(chunk)
                 flag.append(True)
+                if spool is not None:
+                    os.write(spool, chunk)
                 done.set()
                 break
             sink.append(chunk)
+            if spool is not None:
+                os.write(spool, chunk)
             total += len(chunk)
     finally:
         stream.close()
@@ -175,7 +180,7 @@ def _kill_group(pgid: int) -> str:
 
 def run_local(plan: LocalPlan, *, show_answer: bool = False, capture_text: bool = False,
               structured_channel: bool = False, capture_session: bool = False,
-              keep_cwd: bool = False) -> dict:
+              keep_cwd: bool = False, spool_path: str | None = None) -> dict:
     """Run once. Never retries. Returns a redacted status dict (no prompt/paths/session)."""
     require_posix_nonroot()
     p = subprocess.Popen(list(plan.argv), cwd=plan.cwd, env=_minimal_env(), stdin=subprocess.DEVNULL,
@@ -186,7 +191,10 @@ def run_local(plan: LocalPlan, *, show_answer: bool = False, capture_text: bool 
     o_cut: list[bool] = []
     e_cut: list[bool] = []
     cap_hit = threading.Event()
-    ts = [threading.Thread(target=_reader, args=(p.stdout, MAX_RESULT_BYTES, out, o_cut, cap_hit), daemon=True),
+    spool = None
+    if spool_path:
+        spool = os.open(spool_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+    ts = [threading.Thread(target=_reader, args=(p.stdout, MAX_RESULT_BYTES, out, o_cut, cap_hit, spool), daemon=True),
           threading.Thread(target=_reader, args=(p.stderr, STDERR_CAP, err, e_cut, threading.Event()), daemon=True)]
     for t in ts:
         t.start()
@@ -206,6 +214,12 @@ def run_local(plan: LocalPlan, *, show_answer: bool = False, capture_text: bool 
         cleanup = "unproven"
     for t in ts:
         t.join(timeout=2)
+    if spool is not None:
+        os.close(spool)
+        try:
+            os.chmod(spool_path, 0o600)
+        except OSError:
+            pass
     if any(t.is_alive() for t in ts):
         cleanup = "unproven"  # a descendant outside the group still holds our pipes (daemon reader left)
     rc = p.returncode

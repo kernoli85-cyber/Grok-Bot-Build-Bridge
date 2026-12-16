@@ -1,4 +1,4 @@
-# Task collaboration (0.41.0)
+# Task collaboration (0.42.0)
 
 `invoke` can carry a short coding task across more than one call. Each call is one JSON object on stdin and one JSON object on stdout. A long task is `task-open`, then `task-status` / `task-continue` / `task-propose` / `task-apply` / `task-check`. Nothing here opens a port or edits Grok's configuration. Install and the setup report are in `docs/SETUP.md`.
 
@@ -73,7 +73,11 @@ The watch log is mode 0600 under the user state directory. It records turn start
 
 Execute repeats that object with `execute` and `confirm_send`. Adopt does not call the model. The next `task-continue` or `task-propose` passes `--resume` in the same project directory.
 
-The consent token binds `timeout_sec`. Changing it between dry-run and execute is `consent_mismatch`. Three rejected proposals in a row are `reject_cap` and do not call the model again. `task-continue` with no session says to `task-propose` or `task-open`. `task-list` returns up to 32 tasks, including a kept project session.
+The consent token binds `timeout_sec`. Changing it between dry-run and execute is `consent_mismatch`. The user instruction limit is 1024 bytes. Bridge notes, including the new-file sentence and a re-injected goal, are not counted against that limit. Three rejected proposals in a row are `reject_cap` and do not call the model again. A rejection includes `parse_offset`, `parse_reason`, `reply_head`, and `reply_tail`. `task-continue` with no session says to `task-propose` or `task-open`. `task-list` returns up to 32 tasks, including a kept project session.
+
+`watch --follow` prints the same readable lines as a one-shot `watch`, plus a heartbeat while a model call is running. Human CLI turns are not copied into the log: the bridge does not read `~/.grok`. Do not attach `codedb.snapshot`; that name is refused. Optional `context_files` on `task-open` are read-only. A `task-propose` that omits `files` does not include them. After a rejection the next propose re-injects the task goal.
+
+`task-apply` preview adds `preview_warnings` for a large shrink, dropped definitions, and, unless `syntax_check` is false, `py_compile` or `node --check` when that tool exists. `task-check` exit 5 is a warning. `task-repin` updates the pinned grok realpath and keeps the session. If the caller dies mid-turn, `task-status` shows `turn_state` and `task-recover` finishes the turn when Grok's result was spooled.
 
 `task-propose` may set `create` to relative paths that do not exist and `delete` to existing files. Both are in the reviewed preview. Confirm creates a mode `0644` file or unlinks the named file. The set is not atomic. `files` may be `[]` when the call only creates or deletes.
 

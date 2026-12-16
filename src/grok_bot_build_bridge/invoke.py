@@ -22,7 +22,7 @@ APPLY_MAX_ENVELOPE_BYTES = 64 * 1024
 _OPS = frozenset({
     "ask", "ask-context", "propose", "apply",
     "task-open", "task-status", "task-continue", "task-propose", "task-apply", "task-check",
-    "task-close", "task-list", "task-adopt",
+    "task-close", "task-list", "task-adopt", "task-repin", "task-recover",
 })
 _COMMON = frozenset({
     "schema", "op", "executable", "model", "timeout_sec", "max_turns",
@@ -39,16 +39,18 @@ _APPLY = frozenset({
     "proposal_token", "replacement_format",
 })
 _TASK_OPEN = _COMMON | {"source", "files", "goal", "show_report", "turns_max", "timeout_sec",
-                         "workdir", "adopt_session"}
+                         "workdir", "adopt_session", "context_files"}
 _TASK_STATUS = frozenset({"schema", "op", "task_id"})
 _TASK_LIST = frozenset({"schema", "op"})
 _TASK_ADOPT = frozenset({"schema", "op", "task_id", "session_id", "execute", "confirm_send"})
+_TASK_REPIN = frozenset({"schema", "op", "task_id", "executable", "execute", "confirm_send"})
+_TASK_RECOVER = frozenset({"schema", "op", "task_id", "execute", "confirm_send"})
 _TASK_CONTINUE = _COMMON | {"task_id", "follow_up", "show_report", "timeout_sec"}
 _TASK_PROPOSE = (_COMMON - {"show_answer"}) | {
     "task_id", "instruction", "files", "show_proposal", "return_replacement", "save_proposal",
     "replacement_format", "timeout_sec", "create", "delete",
 }
-_TASK_APPLY = frozenset({"schema", "op", "task_id", "show_diff", "confirm_apply"})
+_TASK_APPLY = frozenset({"schema", "op", "task_id", "show_diff", "confirm_apply", "syntax_check"})
 _TASK_CHECK = frozenset({"schema", "op", "task_id", "check", "python", "execute", "confirm_send"})
 _TASK_CLOSE = frozenset({"schema", "op", "task_id", "keep_session"})
 _FORMATS = ("json-v1", "literal-v1", "native-schema-v1")
@@ -115,6 +117,7 @@ def parse_envelope(raw: bytes) -> dict:
         "task-open": _TASK_OPEN, "task-status": _TASK_STATUS, "task-continue": _TASK_CONTINUE,
         "task-propose": _TASK_PROPOSE, "task-apply": _TASK_APPLY, "task-check": _TASK_CHECK,
         "task-close": _TASK_CLOSE, "task-list": _TASK_LIST, "task-adopt": _TASK_ADOPT,
+        "task-repin": _TASK_REPIN, "task-recover": _TASK_RECOVER,
     }[op]
     if set(obj) - allowed:
         raise InvokeError("schema_invalid", "envelope has unknown fields")
@@ -138,6 +141,8 @@ def parse_envelope(raw: bytes) -> dict:
         raise InvokeError("schema_invalid", "task-close requires task_id")
     if op == "task-adopt" and not {"task_id", "session_id"} <= set(obj):
         raise InvokeError("schema_invalid", "task-adopt requires task_id and session_id")
+    if op in {"task-repin", "task-recover"} and "task_id" not in obj:
+        raise InvokeError("schema_invalid", f"{op} requires task_id")
     if op.startswith("task-"):
         return obj
     if not {"executable", "model"} <= set(obj):

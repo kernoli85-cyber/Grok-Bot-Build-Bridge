@@ -26,6 +26,10 @@ def task_log_path(task_id: str) -> Path:
     return user_state_root() / "task-log" / f"{task_id}.log"
 
 
+def spool_path(task_id: str) -> Path:
+    return user_state_root() / "task-spool" / f"{task_id}.out"
+
+
 def append_event(task_id: str, kind: str, **fields: Any) -> None:
     if not isinstance(task_id, str) or not task_id:
         return
@@ -65,14 +69,7 @@ def delete_log(task_id: str) -> None:
         return
 
 
-def render_log(task_id: str) -> str:
-    path = task_log_path(task_id)
-    if not path.is_file() or path.is_symlink():
-        return ""
-    try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+def render_events(raw: str) -> str:
     lines = []
     for row in raw.splitlines():
         try:
@@ -87,6 +84,17 @@ def render_log(task_id: str) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def render_log(task_id: str) -> str:
+    path = task_log_path(task_id)
+    if not path.is_file() or path.is_symlink():
+        return ""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return render_events(raw)
+
+
 def follow_log(task_id: str) -> None:
     """Print the log and keep printing new lines until interrupted."""
     import sys
@@ -94,6 +102,7 @@ def follow_log(task_id: str) -> None:
     sys.stdout.write(render_log(task_id))
     sys.stdout.flush()
     offset = path.stat().st_size if path.is_file() and not path.is_symlink() else 0
+    pending = ""
     while True:
         time.sleep(0.2)
         if not path.is_file() or path.is_symlink():
@@ -107,7 +116,11 @@ def follow_log(task_id: str) -> None:
             handle.seek(offset)
             chunk = handle.read()
             offset = handle.tell()
-        sys.stdout.write(chunk)
+        pending += chunk
+        if "\n" not in pending:
+            continue
+        done, pending = pending.rsplit("\n", 1)
+        sys.stdout.write(render_events(done + "\n"))
         sys.stdout.flush()
 
 

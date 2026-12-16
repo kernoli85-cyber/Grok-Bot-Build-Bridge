@@ -622,6 +622,89 @@ def test_create_and_delete_are_reviewed(monkeypatch, tmp_path, capsys):
     assert not (src / "extra.py").exists()
 
 
+def test_rejection_includes_head_tail_and_offset(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    dummy = tmp_path / "bin" / "grok"
+    dummy.parent.mkdir()
+    dummy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys\n"
+        "prompt = sys.argv[sys.argv.index('--single') + 1]\n"
+        "text = '```\\nnope at the end\\n```' if 'You propose' in prompt else 'Turn 1.'\n"
+        "print(json.dumps({'stopReason': 'end_turn', 'num_turns': 1,\n"
+        " 'usage': {'input_tokens': 1, 'output_tokens': 1},\n"
+        " 'modelUsage': {'provider-model-id': {}}, 'sessionId': 'sess-demo-1', 'text': text}))\n")
+    dummy.chmod(0o755)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Keep this goal.", "turns_max": 3,
+        "context_files": [],
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+               "instruction": "Change the file."}
+    code, pdry = _run(propose, capsys)
+    code, rejected = _run(dict(propose, execute=True, allow_model_call=True,
+                               confirm_send=pdry["consent_token"]), capsys)
+    err = rejected["error"]
+    assert err["code"] == "proposal_chatter"
+    assert err["parse_reason"] == "fence" and isinstance(err["parse_offset"], int)
+    assert "nope" in err["reply_tail"]
+    from grok_bot_build_bridge.cli import main
+    assert main(["watch", task["task_id"]]) == 0
+    watched = capsys.readouterr().out
+    assert "reply_tail" in watched and "nope" in watched
+    from grok_bot_build_bridge.session_watch import render_events
+    assert "heartbeat" in render_events('{"t":"00:00:01","kind":"heartbeat","note":"still"}\n')
+
+
+def test_context_files_are_not_the_default_propose_selection(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    (src / "SPEC.md").write_text("spec\n")
+    os.chmod(src / "SPEC.md", 0o644)
+    dummy, _calls = _dummy(tmp_path)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "context_files": ["SPEC.md"],
+        "goal": "Explain add.", "turns_max": 2,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    assert code == 0, task
+    propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+               "instruction": "Change the code."}
+    code, pdry = _run(propose, capsys)
+    assert code == 0 and "consent_token" in pdry, pdry
+
+
+def test_shrink_warning_and_repin(monkeypatch, tmp_path, capsys):
+    from grok_bot_build_bridge.collab import _shrink_warnings
+    old = "def keep():\n" + ("x = 1\n" * 40)
+    new = "x = 1\n"
+    notes = _shrink_warnings({"bases": {"a.py": old}, "proposed": {"a.py": new}})
+    assert any("shrinks" in note for note in notes) and any("keep" in note for note in notes)
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    dummy, _calls = _dummy(tmp_path)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Explain add.", "turns_max": 2,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    code, bad = _run({"schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy),
+                      "model": dict(MODEL), "source": str(src), "files": ["codedb.snapshot"],
+                      "goal": "no"}, capsys)
+    assert bad["error"]["code"] == "field_invalid"
+    repin = {"schema": "gbbb.invoke/v1", "op": "task-repin", "task_id": task["task_id"]}
+    code, rdry = _run(repin, capsys)
+    code, done = _run(dict(repin, execute=True, confirm_send=rdry["consent_token"]), capsys)
+    assert code == 0 and done["grok_session_id"] == "sess-demo-1", done
+
+
 def test_version_flag():
     from grok_bot_build_bridge import cli
     with pytest.raises(SystemExit) as exc:

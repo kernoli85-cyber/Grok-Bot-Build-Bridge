@@ -22,6 +22,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -159,6 +160,9 @@ def _public(doc: dict, *, report: bool) -> dict[str, Any]:
     else:
         body["report_present"] = bool(doc.get("report"))
     body["workdir"] = doc.get("workdir") or "private"
+    if isinstance(doc.get("turn_state"), dict):
+        body["turn_state"] = {"op": doc["turn_state"].get("op"), "status": doc["turn_state"].get("status")}
+        body["result_ready"] = _spool_ready(doc.get("task_id"))
     resume = _human_resume(doc)
     if resume:
         body["grok_session_id"] = doc["session_id"]
@@ -216,6 +220,8 @@ def _rel_list(value: Any, label: str) -> list[str]:
             rel = normalize_selection(item)
         except PlanRefused as exc:
             raise CollabError(exc.code, exc.message) from None
+        if rel == "codedb.snapshot" or rel.endswith("/codedb.snapshot"):
+            raise CollabError("field_invalid", "codedb.snapshot is ignored; do not attach it")
         if rel in out:
             raise CollabError("field_invalid", f"duplicate {label} path")
         out.append(rel)
@@ -413,6 +419,9 @@ def _files(value: Any) -> list[str]:
         raise CollabError("field_invalid", f"files must be 1..{FILES_MAX} strings")
     if len(set(value)) != len(value):
         raise CollabError("field_invalid", "duplicate file")
+    for rel in value:
+        if rel == "codedb.snapshot" or rel.endswith("/codedb.snapshot"):
+            raise CollabError("field_invalid", "codedb.snapshot is ignored; do not attach it")
     return list(value)
 
 
@@ -465,12 +474,33 @@ def _fail_result(res: dict) -> None:
                       hint=cause, **extra)
 
 
+def _reply_bits(text: str) -> dict[str, Any]:
+    shown, _cut = sanitize_display_text(text or "")
+    return {"reply_head": shown[:180], "reply_tail": shown[-180:] if len(shown) > 180 else shown}
+
+
+def _spool_ready(task_id: Any) -> bool:
+    if not isinstance(task_id, str):
+        return False
+    from .session_watch import spool_path
+    path = spool_path(task_id)
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    from .runner.grok_result import parse_grok_json_result
+    summary = parse_grok_json_result(raw)
+    return summary.parse_status == "ok" and summary.stop_reason not in (None, "")
+
+
 def _run_model(executable: str, prompt: str, choice, *, resume: str | None, show: bool,
                timeout_sec: float, cwd: str | None, keep_cwd: bool, project_cwd: bool = False,
                task_id: str | None = None, op: str = "task"
                ) -> tuple[dict, str | None, str, str, str]:
     from .runner import posix_local as PL
-    from .session_watch import append_event
+    from .session_watch import append_event, spool_path
     created = cwd is None
     if created:
         cwd = PL.make_private_cwd()
@@ -489,13 +519,32 @@ def _run_model(executable: str, prompt: str, choice, *, resume: str | None, show
         if created:
             PL._cleanup_cwd(cwd)
         raise
-    res = PL.run_local(plan, capture_text=True, capture_session=True, keep_cwd=True)
+    spool = None
+    if task_id:
+        spool_file = spool_path(task_id)
+        spool_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(spool_file.parent, 0o700)
+        spool = str(spool_file)
+    stop = threading.Event()
+
+    def _beat() -> None:
+        while not stop.wait(15):
+            append_event(task_id or "", "heartbeat", op=op,
+                         note="model call still running; human CLI turns are not copied")
+
+    beater = threading.Thread(target=_beat, daemon=True)
+    if task_id:
+        beater.start()
+    try:
+        res = PL.run_local(plan, capture_text=True, capture_session=True, keep_cwd=True, spool_path=spool)
+    finally:
+        stop.set()
     session = res.pop("captured_session", None)
     text = res.pop("captured_text", None) or ""
     if task_id:
-        excerpt, _cut = sanitize_display_text(text)
+        bits = _reply_bits(text)
         append_event(task_id, "model_done", op=op, status=str(res.get("status") or ""),
-                     text=excerpt[:400])
+                     reply_head=bits["reply_head"], reply_tail=bits["reply_tail"])
     res.pop("captured_meta", None)
     res.pop("structured_state", None)
     res.pop("structured_value", None)
@@ -525,6 +574,11 @@ def task_open(obj: dict) -> tuple[dict, int]:
     execute = _model_gate(obj)
     executable = _given_executable(obj["executable"])
     files = _files(obj.get("files"))
+    context_files = _rel_list(obj.get("context_files"), "context_files") if "context_files" in obj else []
+    if set(files) & set(context_files) or len(files) + len(context_files) > FILES_MAX:
+        raise CollabError("field_invalid", "context_files must be distinct and fit in the file cap")
+    for rel in context_files:
+        _path_state(obj["source"], rel, want="file")
     goal = _text(obj.get("goal"), "goal")
     turns_max = obj.get("turns_max", TURNS_MAX_LIMIT)
     if isinstance(turns_max, bool) or not isinstance(turns_max, int) or not 1 <= turns_max <= TURNS_MAX_LIMIT:
@@ -541,8 +595,10 @@ def task_open(obj: dict) -> tuple[dict, int]:
     if workdir == "project":
         _trusted_project(obj["source"])
     key, created = load_or_create_consent_key(str(user_config_root() / "consent.key"))
-    prompt, context = _pack(obj["source"], files, "Task. Do not edit files or claim that you did.\n" + goal, key)
+    prompt, context = _pack(obj["source"], files + context_files,
+                            "Task. Do not edit files or claim that you did.\n" + goal, key)
     binding = _open_binding(executable, choice, files, goal, turns_max, prompt, timeout_sec, workdir, adopt)
+    binding["context_files"] = context_files
     token = _token(key, binding)
     if not execute:
         return {"schema": "gbbb.invoke/v1", "op": "task-open", "mode": "dry_run", "model_call": False,
@@ -576,6 +632,7 @@ def task_open(obj: dict) -> tuple[dict, int]:
         "turns_used": 1, "turns_max": turns_max, "timeout_sec": timeout_sec,
         "session_id": session, "session_cwd": cwd, "created_at": time.time(),
         "workdir": workdir, "keep_session": project, "rejected_streak": 0,
+        "goal": goal, "context_files": context_files,
         "phase": "open" if session else "no_session", "report": report, "proposal": None,
     }
     _write_task(doc)
@@ -636,10 +693,18 @@ def task_continue(obj: dict) -> tuple[dict, int]:
                 "timeout_sec": timeout_sec, "context": context}, 0
     if obj.get("confirm_send") != token:
         raise CollabError("consent_mismatch", "token does not match this follow-up")
-    res, session, _raw, report, _cwd = _run_model(
-        doc["executable"], prompt, choice, resume=doc["session_id"], show=show,
-        timeout_sec=timeout_sec, cwd=cwd, keep_cwd=True,
-        project_cwd=doc.get("workdir") == "project", task_id=doc["task_id"], op="task-continue")
+    doc["turn_state"] = {"op": "task-continue", "status": "running"}
+    _write_task(doc)
+    try:
+        res, session, _raw, report, _cwd = _run_model(
+            doc["executable"], prompt, choice, resume=doc["session_id"], show=show,
+            timeout_sec=timeout_sec, cwd=cwd, keep_cwd=True,
+            project_cwd=doc.get("workdir") == "project", task_id=doc["task_id"], op="task-continue")
+    except CollabError:
+        doc.pop("turn_state", None)
+        _write_task(doc)
+        raise
+    doc.pop("turn_state", None)
     doc["turns_used"] += 1
     if session:
         doc["session_id"] = session
@@ -662,7 +727,11 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     doc = _read_task(obj.get("task_id"))
     _turn_room(doc)
     _task_cwd(doc)
-    files = _rel_list(obj.get("files"), "files") if "files" in obj else list(doc["files"])
+    if "files" in obj:
+        files = _rel_list(obj.get("files"), "files")
+    else:
+        context = set(doc.get("context_files") or [])
+        files = [path for path in doc["files"] if path not in context]
     if any(path not in doc["files"] for path in files):
         raise CollabError("field_invalid", "propose files must be part of the task selection")
     create = _rel_list(obj.get("create"), "create") if "create" in obj else []
@@ -695,9 +764,13 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     packed = None
     texts: dict[str, str] = {}
     if model_files:
+        notes = []
+        if not doc.get("session_id") and doc.get("goal"):
+            notes.append("Task goal, already set. Do not ask for it again.\n" + str(doc["goal"]))
         try:
             packed, texts, _skipped = stage_proposal(
-                doc["source"], files, instruction, key, fmt, create=create)
+                doc["source"], files, instruction, key, fmt, create=create,
+                extra_note="\n".join(notes), context=list(doc.get("context_files") or []))
         except (ContextError, SnapshotError) as exc:
             raise CollabError(exc.code, exc.message) from None
         except OSError:
@@ -723,16 +796,29 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     proposed: dict[str, str] = {}
     res: dict[str, Any] = {"status": "succeeded"}
     if model_files:
-        res, session, raw, _shown, _cwd = _run_model(
-            doc["executable"], packed.prompt, choice, resume=doc.get("session_id"), show=False,
-            timeout_sec=timeout_sec, cwd=doc.get("session_cwd"), keep_cwd=True,
-            project_cwd=doc.get("workdir") == "project", task_id=doc["task_id"], op="task-propose")
+        doc["turn_state"] = {"op": "task-propose", "status": "running"}
+        _write_task(doc)
+        try:
+            res, session, raw, _shown, _cwd = _run_model(
+                doc["executable"], packed.prompt, choice, resume=doc.get("session_id"), show=False,
+                timeout_sec=timeout_sec, cwd=doc.get("session_cwd"), keep_cwd=True,
+                project_cwd=doc.get("workdir") == "project", task_id=doc["task_id"], op="task-propose")
+        except CollabError:
+            doc.pop("turn_state", None)
+            _write_task(doc)
+            raise
+        doc.pop("turn_state", None)
         from .proposal import ProposalError, parse_proposal
         try:
             proposed = parse_proposal(raw, model_files, fmt=fmt, nonce="")
         except ProposalError as exc:
             _replace_session_cwd(doc)
-            append_event(doc["task_id"], "proposal_rejected", code=exc.code)
+            bits = _reply_bits(raw)
+            extra = dict(getattr(exc, "extra", {}) or {})
+            extra.update(bits)
+            append_event(doc["task_id"], "proposal_rejected", code=exc.code,
+                         parse_offset=extra.get("parse_offset"), parse_reason=extra.get("parse_reason"),
+                         reply_head=bits["reply_head"], reply_tail=bits["reply_tail"])
             if exc.code == "proposal_chatter":
                 hint = ("This rejected proposal did not count toward turns_max. "
                         "The next task-propose starts a fresh Grok session in this same task. "
@@ -741,12 +827,21 @@ def task_propose(obj: dict) -> tuple[dict, int]:
                 hint = ("This rejected proposal did not count toward turns_max. "
                         "The next task-propose starts a fresh Grok session in this same task.")
             raise CollabError(exc.code, exc.message, hint=hint,
-                              turns_used=doc["turns_used"], turns_max=doc["turns_max"]) from None
+                              turns_used=doc["turns_used"], turns_max=doc["turns_max"], **extra) from None
         doc["turns_used"] += 1
         doc["rejected_streak"] = 0
         if isinstance(session, str) and session:
             doc["session_id"] = session
         append_event(doc["task_id"], "proposal_accepted", paths=model_files)
+    kept_pending: list[str] = []
+    old = doc.get("proposal") if isinstance(doc.get("proposal"), dict) else None
+    if old and save:
+        for path in old.get("files") or []:
+            if path not in model_files and path not in delete and path in (old.get("proposed") or {}):
+                proposed[path] = old["proposed"][path]
+                bases[path] = (old.get("bases") or {}).get(path, "")
+                model_files.append(path)
+                kept_pending.append(path)
     ptoken = proposal_token(
         key, model_files, bases, proposed, fmt=fmt) if model_files else "delete-only"
     saved = None
@@ -765,7 +860,10 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     body.update(mode="execute", model_call=bool(model_files), op="task-propose", proposal_saved=bool(saved),
                 proposal_token=ptoken, source_writes=False, create=create, delete=delete,
                 result_status=res.get("status"), model_identity=res.get("model_identity"),
-                base_sha256=[hashlib.sha256(bases.get(path, "").encode()).hexdigest() for path in model_files])
+                base_sha256=[hashlib.sha256(bases.get(path, "").encode()).hexdigest() for path in model_files],
+                kept_pending=kept_pending)
+    if kept_pending:
+        body["warning"] = "Previously accepted files were missing from this proposal and were kept."
     if res.get("reported_usage_keys"):
         body["reported_usage_keys"] = res["reported_usage_keys"]
     if ret and model_files:
@@ -798,6 +896,10 @@ def task_apply(obj: dict) -> tuple[dict, int]:
     except ApplyError as exc:
         raise CollabError(exc.code, exc.message) from None
     body["task_id"] = doc["task_id"]
+    if _flag(obj, "syntax_check") or "syntax_check" not in obj:
+        body["preview_warnings"] = _preview_warnings(saved)
+    else:
+        body["preview_warnings"] = _shrink_warnings(saved)
     if body.get("applied") and obj.get("confirm_apply"):
         from .session_watch import append_event
         doc["phase"] = "applied"
@@ -812,9 +914,116 @@ def check_argv(python: str) -> list[str]:
     return [python, "-m", "pytest", "-q", "--tb=line", "-p", "no:cacheprovider"]
 
 
+def _check_python_path() -> Path:
+    return user_config_root() / "check-python.json"
+
+
+def _saved_check_python() -> str | None:
+    path = _check_python_path()
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    python = data.get("python") if isinstance(data, dict) else None
+    if isinstance(python, str) and python.startswith("/") and os.path.isfile(python) and os.access(python, os.X_OK):
+        return python
+    return None
+
+
+def _store_check_python(python: str) -> None:
+    path = _check_python_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.is_symlink():
+        return
+    blob = json.dumps({"python": python}, separators=(",", ":")).encode()
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, blob)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def _lost_defs(old: str, new: str) -> list[str]:
+    import re
+    pattern = re.compile(r"^(?:def |class |function |export function |export const )(\w+)", re.M)
+    before = set(pattern.findall(old))
+    after = set(pattern.findall(new))
+    return sorted(before - after)
+
+
+def _shrink_warnings(saved: dict) -> list[str]:
+    warnings = []
+    bases = saved.get("bases") or {}
+    proposed = saved.get("proposed") or {}
+    for path, new in proposed.items():
+        old = bases.get(path, "")
+        if len(old) >= 200 and len(new) < int(len(old) * 0.6):
+            pct = 100 - int(100 * len(new) / max(len(old), 1))
+            warnings.append(f"{path} shrinks by about {pct}%")
+        missing = _lost_defs(old, new)
+        if missing:
+            warnings.append(f"{path} drops definitions: {', '.join(missing[:8])}")
+    return warnings
+
+
+def _syntax_warning(path: str, text: str) -> str | None:
+    import tempfile
+    suffix = os.path.splitext(path)[1]
+    if suffix == ".py":
+        cmd = [sys.executable, "-m", "py_compile"]
+    elif suffix == ".js":
+        import shutil
+        node = shutil.which("node")
+        if not node:
+            return None
+        cmd = [node, "--check"]
+    else:
+        return None
+    name = ""
+    fd = -1
+    try:
+        fd, name = tempfile.mkstemp(suffix=suffix)
+        os.write(fd, text.encode())
+        os.close(fd)
+        fd = -1
+        proc = subprocess.run(cmd + [name], shell=False, capture_output=True, text=True, timeout=15,
+                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if name:
+            try:
+                os.unlink(name)
+            except OSError:
+                pass
+    if proc.returncode == 0:
+        return None
+    tail, _cut = sanitize_display_text((proc.stderr or proc.stdout or "")[-180:])
+    return f"{path} failed {os.path.basename(cmd[0])} check: {tail}"
+
+
+def _preview_warnings(saved: dict) -> list[str]:
+    warnings = _shrink_warnings(saved)
+    proposed = saved.get("proposed") or {}
+    for path, text in proposed.items():
+        note = _syntax_warning(path, text)
+        if note:
+            warnings.append(note)
+    return warnings
+
+
 def _python_path(value: Any) -> str:
     if value is None:
-        return sys.executable
+        saved = _saved_check_python()
+        return saved or sys.executable
     if not isinstance(value, str) or not value.startswith("/") or any(ch in value for ch in " \t\n|&;<>`$"):
         raise CollabError("field_invalid", "python must be an absolute path")
     if not os.path.isfile(value) or not os.access(value, os.X_OK):
@@ -896,12 +1105,15 @@ def task_check(obj: dict) -> tuple[dict, int]:
     fd, _idents = _open_chain(_source_parts(doc["source"]), os.geteuid())
     os.close(fd)
     result = run_allowlisted_check(check_id, doc["source"], python)
+    if result["exit_code"] == 5:
+        result["warning"] = True
+        result["hint"] = "pytest collected no tests (exit 5). This is a warning, not a failed test."
     if doc.get("phase") not in {"applied", "proposal_ready"}:
         doc["phase"] = "checked"
     _write_task(doc)
     body = _public(doc, report=False)
     body.update(mode="execute", model_call=False, op="task-check", check=result)
-    return body, 0 if result["exit_code"] == 0 else 3
+    return body, 0 if result["exit_code"] in (0, 5) else 3
 
 
 def run_task(obj: dict) -> tuple[dict, int]:
@@ -924,6 +1136,10 @@ def run_task(obj: dict) -> tuple[dict, int]:
         return task_list(obj)
     if op == "task-adopt":
         return task_adopt(obj)
+    if op == "task-repin":
+        return task_repin(obj)
+    if op == "task-recover":
+        return task_recover(obj)
     raise CollabError("schema_invalid", "unknown task op")
 
 
@@ -1001,6 +1217,85 @@ def task_adopt(obj: dict) -> tuple[dict, int]:
     return body, 0
 
 
+def task_repin(obj: dict) -> tuple[dict, int]:
+    """Consented update of the pinned grok realpath. Keeps the session and cwd."""
+    from .runner import posix_local as PL
+    doc = _read_task(obj.get("task_id"))
+    executable = _given_executable(obj["executable"]) if "executable" in obj else doc["executable"]
+    try:
+        PL.validate_executable(executable)
+    except PL.RunnerError as exc:
+        raise CollabError(exc.code, exc.message) from None
+    new_real = os.path.realpath(executable)
+    execute = _flag(obj, "execute")
+    if execute and "confirm_send" not in obj:
+        raise CollabError("send_not_confirmed", "real call requires confirm_send from the dry-run")
+    key, _created = load_or_create_consent_key(str(user_config_root() / "consent.key"))
+    binding = {"op": "task-repin", "task_id": doc["task_id"], "executable": executable,
+               "old_realpath": doc.get("executable_realpath"), "new_realpath": new_real}
+    token = _token(key, binding)
+    if not execute:
+        return {"schema": "gbbb.invoke/v1", "op": "task-repin", "mode": "dry_run", "model_call": False,
+                "task_id": doc["task_id"], "consent_token": token, "executable_realpath": new_real,
+                "source_writes": False}, 0
+    if obj.get("confirm_send") != token:
+        raise CollabError("consent_mismatch", "token does not match this repin")
+    doc["executable"] = executable
+    doc["executable_realpath"] = new_real
+    _write_task(doc)
+    body = _public(doc, report=False)
+    body.update(mode="execute", model_call=False, op="task-repin", source_writes=False,
+                executable_realpath=new_real)
+    return body, 0
+
+
+def task_recover(obj: dict) -> tuple[dict, int]:
+    """Finish a turn whose caller died after Grok wrote a result. No new model call."""
+    from .runner.grok_result import parse_grok_json_result, result_text_meta
+    from .session_watch import spool_path
+    doc = _read_task(obj.get("task_id"))
+    state = doc.get("turn_state")
+    if not isinstance(state, dict) or state.get("status") != "running":
+        raise CollabError("nothing_to_recover", "this task has no interrupted turn",
+                          hint="Nothing is waiting. Continue with task-status.")
+    path = spool_path(doc["task_id"])
+    if not path.is_file() or path.is_symlink():
+        raise CollabError("result_not_ready", "Grok has not finished a parseable result",
+                          hint="Wait, or start a new task-open if the process is gone.")
+    raw = path.read_bytes()
+    summary = parse_grok_json_result(raw)
+    if summary.parse_status != "ok":
+        raise CollabError("result_not_ready", "Grok has not finished a parseable result")
+    execute = _flag(obj, "execute")
+    if execute and "confirm_send" not in obj:
+        raise CollabError("send_not_confirmed", "real call requires confirm_send from the dry-run")
+    key, _created = load_or_create_consent_key(str(user_config_root() / "consent.key"))
+    binding = {"op": "task-recover", "task_id": doc["task_id"], "spool_sha256": hashlib.sha256(raw).hexdigest()}
+    token = _token(key, binding)
+    if not execute:
+        return {"schema": "gbbb.invoke/v1", "op": "task-recover", "mode": "dry_run", "model_call": False,
+                "task_id": doc["task_id"], "consent_token": token, "result_ready": True,
+                "source_writes": False}, 0
+    if obj.get("confirm_send") != token:
+        raise CollabError("consent_mismatch", "token does not match this recover")
+    if summary.session_id:
+        doc["session_id"] = summary.session_id
+    doc["turns_used"] = int(doc.get("turns_used") or 0) + 1
+    doc.pop("turn_state", None)
+    meta = result_text_meta(raw)
+    text = meta.get("text") or ""
+    shown, _cut = sanitize_display_text(text)
+    doc["report"] = shown[:REPORT_MAX]
+    _write_task(doc)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    body = _public(doc, report=True)
+    body.update(mode="execute", model_call=False, op="task-recover", recovered=True, source_writes=False)
+    return body, 0
+
+
 def invoke_plan(*, live: bool, grok: str | None = None) -> dict[str, Any]:
     """Fixture plans use placeholders. Live plans name this process's distro, user, and binaries."""
     example = {
@@ -1041,7 +1336,11 @@ def invoke_plan(*, live: bool, grok: str | None = None) -> dict[str, Any]:
 def probe_alias(executable: str, alias: str) -> dict[str, Any]:
     """One opt-in model call. Returns usage-key names only, not the answer."""
     if _PROBE_RUNNER is not None:
-        return _PROBE_RUNNER(executable, alias)
+        out = _PROBE_RUNNER(executable, alias)
+        if isinstance(out, dict) and out.get("model_identity") == "mismatch" and "note" not in out:
+            out["note"] = ("Informational for a local alias. Copy reported_usage_keys into expect_usage_keys. "
+                           "This is not a failure of the alias.")
+        return out
     from .invoke import _model_choice
     from .runner import posix_local as PL
     exe = _given_executable(executable)
@@ -1058,8 +1357,12 @@ def probe_alias(executable: str, alias: str) -> dict[str, Any]:
         PL._cleanup_cwd(cwd)
         raise
     res = PL.run_local(plan, capture_text=False, capture_session=False, keep_cwd=False)
-    return {"alias": alias, "model_call": True, "model_identity": res.get("model_identity"),
-            "reported_usage_keys": list(res.get("reported_usage_keys") or [])}
+    out = {"alias": alias, "model_call": True, "model_identity": res.get("model_identity"),
+           "reported_usage_keys": list(res.get("reported_usage_keys") or [])}
+    if out["model_identity"] == "mismatch":
+        out["note"] = ("Informational for a local alias. Copy reported_usage_keys into expect_usage_keys. "
+                       "This is not a failure of the alias.")
+    return out
 
 
 _PYTEST_CANDIDATES = ("/usr/bin/python3", "/usr/bin/python")
@@ -1122,6 +1425,8 @@ def run_setup(*, live: bool = False, save: bool = False, desired: str | None = N
     plan = invoke_plan(live=live, grok=discovered if live else None)
     if live:
         body_pytest = _pytest_report(sys.executable)
+        if body_pytest.get("suggested_python"):
+            _store_check_python(body_pytest["suggested_python"])
     else:
         body_pytest = {"probed": False, "available": None,
                        "note": "Run setup --live to see whether this interpreter can import pytest."}
