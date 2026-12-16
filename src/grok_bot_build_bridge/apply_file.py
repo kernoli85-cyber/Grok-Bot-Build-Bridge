@@ -435,7 +435,8 @@ def replacement_text(obj: Any, file: str) -> str:
 
 
 def _set_token(key: bytes, source: str, opened: list[_Opened], replacements: dict[str, str],
-               proposal_token: str, *, show_diff: bool) -> str:
+               proposal_token: str, *, show_diff: bool, deletes: list[_Opened] | None = None) -> str:
+    gone = list(deletes or [])
     body = {
         "schema": "gbbb.apply_set/v1",
         "op": "task-apply",
@@ -443,7 +444,10 @@ def _set_token(key: bytes, source: str, opened: list[_Opened], replacements: dic
         "files": [item.file for item in opened],
         "idents": [[item.dev, item.ino, item.mode, item.uid] for item in opened],
         "base_sha256": [hashlib.sha256(item.data).hexdigest() for item in opened],
-        "replacement_sha256": [hashlib.sha256(replacements[item.file].encode()).hexdigest() for item in opened],
+        "replacement_sha256": [hashlib.sha256(replacements.get(item.file, "").encode()).hexdigest()
+                               for item in opened],
+        "deletes": [item.file for item in gone],
+        "delete_sha256": [hashlib.sha256(item.data).hexdigest() for item in gone],
         "proposal_token": proposal_token,
         "show_diff": bool(show_diff),
     }
@@ -451,32 +455,146 @@ def _set_token(key: bytes, source: str, opened: list[_Opened], replacements: dic
     return hmac.new(key, b"apply-set\x00" + payload, hashlib.sha256).hexdigest()[:32]
 
 
+def _missing_target(source: str, file: str, claimed: str) -> _Opened:
+    if claimed != hashlib.sha256(b"").hexdigest():
+        raise ApplyError("proposal_base_changed", "a new file already has bytes")
+    require_platform()
+    uid = _refuse_root()
+    try:
+        rel = normalize_selection(file)
+    except PlanRefused as exc:
+        raise ApplyError(exc.code, exc.message) from None
+    root, root_idents = _open_chain(_source_parts(source), uid)
+    try:
+        root_dev = os.fstat(root).st_dev
+        parent = os.dup(root)
+        parents = list(root_idents)
+        try:
+            comps = rel.split("/")
+            for comp in comps[:-1]:
+                try:
+                    nfd = os.open(comp, DIR_FLAGS, dir_fd=parent)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT):
+                        raise ApplyError("symlink_or_not_dir", "a parent is missing, not a directory, or a symlink") from None
+                    raise ApplyError("open_failed", "cannot open a parent directory") from None
+                os.close(parent)
+                parent = nfd
+                st = os.fstat(parent)
+                if st.st_dev != root_dev:
+                    raise ApplyError("other_filesystem", "parent is on a different filesystem")
+                try:
+                    _check_dir_trust(st, uid)
+                except SnapshotError as exc:
+                    raise ApplyError(exc.code, exc.message) from None
+                parents.append((st.st_dev, st.st_ino))
+            try:
+                fd = os.open(comps[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+            except OSError as exc:
+                if exc.errno != errno.ENOENT:
+                    raise ApplyError("open_failed", "new file path is not available") from None
+            else:
+                os.close(fd)
+                raise ApplyError("proposal_base_changed", "a new file already exists")
+            return _Opened(source, rel, b"", "", root_dev, 0, 0o644, uid, tuple(parents))
+        finally:
+            os.close(parent)
+    finally:
+        os.close(root)
+
+
+def _create_file(opened: _Opened, replacement: str) -> None:
+    payload = replacement.encode()
+    uid = _refuse_root()
+    root, _idents = _open_chain(_source_parts(opened.source), uid)
+    parent = -1
+    fd = -1
+    try:
+        parent = os.dup(root)
+        comps = opened.file.split("/")
+        for comp in comps[:-1]:
+            nfd = os.open(comp, DIR_FLAGS, dir_fd=parent)
+            os.close(parent)
+            parent = nfd
+        fd = os.open(comps[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o644, dir_fd=parent)
+        os.write(fd, payload)
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno == errno.EEXIST:
+            raise ApplyError("proposal_base_changed", "a new file already exists") from None
+        raise ApplyError("open_failed", "the new file could not be created") from None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if parent >= 0:
+            os.close(parent)
+        os.close(root)
+
+
+def _unlink_file(opened: _Opened) -> None:
+    uid = _refuse_root()
+    root, _idents = _open_chain(_source_parts(opened.source), uid)
+    parent = -1
+    try:
+        parent = os.dup(root)
+        comps = opened.file.split("/")
+        for comp in comps[:-1]:
+            nfd = os.open(comp, DIR_FLAGS, dir_fd=parent)
+            os.close(parent)
+            parent = nfd
+        current, _dev, _ino, _mode, _owner = _read_file(parent, comps[-1], opened.dev, uid)
+        if hashlib.sha256(current).hexdigest() != hashlib.sha256(opened.data).hexdigest():
+            raise ApplyError("proposal_base_changed", "a file changed since the proposal")
+        os.unlink(comps[-1], dir_fd=parent)
+    finally:
+        if parent >= 0:
+            os.close(parent)
+        os.close(root)
+
+
 def run_apply_set(*, source: str, replacements: dict[str, str], key: bytes, base_sha256: list[str],
                   proposal_token: str, replacement_format: str, show_diff: bool = False,
-                  confirm_apply: str | None = None) -> tuple[dict[str, Any], int]:
+                  confirm_apply: str | None = None, creates: list[str] | None = None,
+                  deletes: list[str] | None = None) -> tuple[dict[str, Any], int]:
     """One confirmation for several files. Not one transaction.
 
     Every file is checked before the first rename. After that, a failure stops
     the loop and reports the files already replaced. There is no rollback.
     """
     from .proposal import FORMATS, proposal_binding_token
+    created = list(creates or [])
+    removed = list(deletes or [])
     paths = list(replacements)
-    if not 1 <= len(paths) <= 4 or len(base_sha256) != len(paths):
+    if created and set(created) - set(paths):
+        raise ApplyError("selection_invalid", "create paths must be in the proposal")
+    if not paths and not removed:
         raise ApplyError("selection_invalid", "a reviewed apply covers 1..4 files")
+    if paths and (not 1 <= len(paths) <= 4 or len(base_sha256) != len(paths)):
+        raise ApplyError("selection_invalid", "a reviewed apply covers 1..4 files")
+    if len(removed) > 4:
+        raise ApplyError("selection_invalid", "a reviewed apply deletes at most 4 files")
     if replacement_format not in FORMATS:
         raise ApplyError("field_invalid", "replacement format is not known")
-    expected = proposal_binding_token(
-        key, fmt=replacement_format, selection=paths, base_sha256=list(base_sha256),
-        proposed_sha256=[hashlib.sha256(replacements[path].encode()).hexdigest() for path in paths])
-    if not hmac.compare_digest(proposal_token, expected):
+    if paths:
+        expected = proposal_binding_token(
+            key, fmt=replacement_format, selection=paths, base_sha256=list(base_sha256),
+            proposed_sha256=[hashlib.sha256(replacements[path].encode()).hexdigest() for path in paths])
+        if not hmac.compare_digest(proposal_token, expected):
+            raise ApplyError("proposal_mismatch", "proposal token does not bind this set")
+    elif proposal_token != "delete-only":
         raise ApplyError("proposal_mismatch", "proposal token does not bind this set")
     opened: list[_Opened] = []
     for path, claimed in zip(paths, base_sha256):
-        item = _open_target(source, path)
-        if item.file != path or hashlib.sha256(item.data).hexdigest() != claimed:
-            raise ApplyError("proposal_base_changed", "a selected file changed since the proposal")
+        if path in created:
+            item = _missing_target(source, path, claimed)
+        else:
+            item = _open_target(source, path)
+            if item.file != path or hashlib.sha256(item.data).hexdigest() != claimed:
+                raise ApplyError("proposal_base_changed", "a selected file changed since the proposal")
         opened.append(item)
-    token = _set_token(key, source, opened, replacements, proposal_token, show_diff=show_diff)
+    gone = [_open_target(source, path) for path in removed]
+    token = _set_token(key, source, opened, replacements, proposal_token, show_diff=show_diff, deletes=gone)
     diffs = []
     if show_diff:
         from .proposal import render_unified_diff
@@ -485,7 +603,9 @@ def run_apply_set(*, source: str, replacements: dict[str, str], key: bytes, base
     body: dict[str, Any] = {
         "schema": "gbbb.invoke/v1", "op": "task-apply", "model_call": False, "network": False,
         "retry": False, "stored": False, "db": False, "outbox": False, "mcp": False,
-        "lineage": "proposal", "file_count": len(opened), "apply_token": token,
+        "lineage": "proposal", "file_count": len(opened) + len(gone), "apply_token": token,
+        "files_created": [item.file for item in opened if item.ino == 0],
+        "files_deleted": [item.file for item in gone],
         "limits": {
             "atomic": "each file is one rename; the set is not atomic",
             "rollback": "none",
@@ -499,13 +619,17 @@ def run_apply_set(*, source: str, replacements: dict[str, str], key: bytes, base
         body.update(mode="preview", applied=False, partial=False, source_writes=False, files_written=[])
         return body, 0
     if not hmac.compare_digest(confirm_apply, token):
-        other = _set_token(key, source, opened, replacements, proposal_token, show_diff=not show_diff)
+        other = _set_token(key, source, opened, replacements, proposal_token, show_diff=not show_diff, deletes=gone)
         if hmac.compare_digest(confirm_apply, other):
             raise ApplyError("confirm_flag_mismatch", "show_diff does not match the preview")
         raise ApplyError("consent_mismatch", "token does not match this reviewed set")
     written: list[str] = []
     try:
         for item in opened:
+            if item.ino == 0:
+                _create_file(item, replacements[item.file])
+                written.append(item.file)
+                continue
             if item.text == replacements[item.file]:
                 continue
             outcome = _replace(item, replacements[item.file], None)
@@ -526,6 +650,18 @@ def run_apply_set(*, source: str, replacements: dict[str, str], key: bytes, base
         body.update(mode="apply", applied=False, partial=True, source_writes=True,
                     files_written=written, status="partial", error="io_error")
         return body, 3
-    body.update(mode="apply", applied=bool(written), partial=False, source_writes=bool(written),
-                files_written=written, status="applied" if written else "unchanged")
+    deleted: list[str] = []
+    try:
+        for item in gone:
+            _unlink_file(item)
+            deleted.append(item.file)
+    except ApplyError as exc:
+        if not written and not deleted:
+            raise
+        body.update(mode="apply", applied=False, partial=True, source_writes=True,
+                    files_written=written, files_deleted=deleted, status="partial", error=exc.code)
+        return body, 3
+    changed = bool(written or deleted)
+    body.update(mode="apply", applied=changed, partial=False, source_writes=changed,
+                files_written=written, files_deleted=deleted, status="applied" if changed else "unchanged")
     return body, 0

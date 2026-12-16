@@ -306,6 +306,22 @@ def cmd_repo_plan(args: argparse.Namespace) -> int:
     return 0 if plan["status"] in {"planned", "partial"} else 2
 
 
+def cmd_watch(args: argparse.Namespace) -> int:
+    import re
+    from .session_watch import follow_log, render_log
+    if not re.fullmatch(r"[0-9a-f]{16}", args.task_id or ""):
+        sys.stdout.write("task id must be 16 hex characters\n")
+        return 2
+    if args.follow:
+        try:
+            follow_log(args.task_id)
+        except KeyboardInterrupt:
+            return 0
+        return 0
+    sys.stdout.write(render_log(args.task_id))
+    return 0
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
     from .collab import CollabError, run_setup
     try:
@@ -1469,6 +1485,10 @@ def build_parser() -> argparse.ArgumentParser:
         "invoke",
         help="JSON stdin envelope: ask, propose, apply, or a task op inside POSIX/WSL",
     ).set_defaults(func=cmd_invoke)
+    p_watch = sub.add_parser("watch", help="Print the task event log. Does not call Grok")
+    p_watch.add_argument("task_id")
+    p_watch.add_argument("--follow", action="store_true", help="Keep printing new events")
+    p_watch.set_defaults(func=cmd_watch)
     p_setup = sub.add_parser("setup", help="Guided setup report. Writes only bridge preferences, and only with --save")
     p_setup.add_argument("--live", action="store_true", help="Probe this machine. Default is packaged fixture data")
     p_setup.add_argument("--save", action="store_true", help="Write bridge preferences.json")

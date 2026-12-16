@@ -186,40 +186,66 @@ def pack_proposal(snapshot_dir: str, selections: list[str], instruction: str, *,
     return packed, texts
 
 
-def stage_proposal(source: str, files: list[str], instruction: str, key: bytes, fmt: str = "json-v1"):
-    """Read the selection through the snapshot pipe and pack a proposal prompt."""
+def stage_proposal(source: str, files: list[str], instruction: str, key: bytes, fmt: str = "json-v1",
+                   create: list[str] | None = None):
+    """Read the selection through the snapshot pipe and pack a proposal prompt.
+
+    ``create`` paths are not on disk. They are packed as empty files. The source
+    tree is not modified.
+    """
     from . import snapshot_posix as S
+    created = list(create or [])
+    note = instruction
+    if created:
+        note = instruction + "\nNew paths have empty text. Return the full file text for each one."
     staging = tempfile.mkdtemp(prefix="gbbb-ctx-stage-")
     try:
         os.chmod(staging, 0o700)
-        rep = S.read_selection(source, list(files))
-        missing = sorted(set(files) - {rel for rel, _data in rep.files})
-        if missing:
-            raise ContextError("selection_not_readable",
-                               "a selected file was skipped by the snapshot safety rules",
-                               skipped=len(missing))
-        read_fd, write_fd = os.pipe()
-        errs: list[BaseException] = []
+        if files:
+            rep = S.read_selection(source, list(files))
+            missing = sorted(set(files) - {rel for rel, _data in rep.files})
+            if missing:
+                raise ContextError("selection_not_readable",
+                                   "a selected file was skipped by the snapshot safety rules",
+                                   skipped=len(missing))
+            read_fd, write_fd = os.pipe()
+            errs: list[BaseException] = []
 
-        def send():
+            def send():
+                try:
+                    S.send_report(rep, write_fd, deadline_s=30)
+                except BaseException as exc:
+                    errs.append(exc)
+                finally:
+                    os.close(write_fd)
+
+            thread = threading.Thread(target=send)
+            thread.start()
             try:
-                S.send_report(rep, write_fd, deadline_s=30)
-            except BaseException as exc:
-                errs.append(exc)
+                received = S.receive_snapshot(read_fd, staging, deadline_s=30)
             finally:
-                os.close(write_fd)
-
-        thread = threading.Thread(target=send)
-        thread.start()
-        try:
-            received = S.receive_snapshot(read_fd, staging, deadline_s=30)
-        finally:
-            thread.join()
-            os.close(read_fd)
-        if errs:
-            raise errs[0]
-        packed, texts = pack_proposal(received.snapshot_dir, list(files), instruction, consent_key=key, fmt=fmt)
-        return packed, texts, rep.skipped
+                thread.join()
+                os.close(read_fd)
+            if errs:
+                raise errs[0]
+            snapshot_dir = received.snapshot_dir
+            skipped = rep.skipped
+        else:
+            os.chmod(staging, 0o700)
+            os.mkdir(os.path.join(staging, "files"), 0o700)
+            marker = os.open(os.path.join(staging, "COMPLETE"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(marker)
+            snapshot_dir = staging
+            skipped = []
+        for rel in created:
+            dest = os.path.join(snapshot_dir, "files", rel)
+            parent = os.path.dirname(dest)
+            if parent:
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+            fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        packed, texts = pack_proposal(snapshot_dir, list(files) + created, note, consent_key=key, fmt=fmt)
+        return packed, texts, skipped
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 

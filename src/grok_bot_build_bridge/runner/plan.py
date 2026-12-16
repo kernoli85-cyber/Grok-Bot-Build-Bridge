@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import sys
 import re
 from dataclasses import dataclass
@@ -466,6 +467,22 @@ ASK_MAX_TURNS_LIMIT = 10
 ASK_MAX_TIMEOUT_SEC = 600.0
 ASK_LOCAL_MAX_TIMEOUT_SEC = 1800.0  # only for owner-registered custom_local aliases
 _ASK_CWD = re.compile(r"^/tmp/gbbb-ask-[A-Za-z0-9]{8,32}$")
+
+
+def _project_cwd_ok(path: str) -> bool:
+    """Absolute directory owned by this user, not a symlink, not world-writable."""
+    if not isinstance(path, str) or not path.startswith("/") or "\x00" in path:
+        return False
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts[1:]):
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return False
+    return not (stat.S_IMODE(st.st_mode) & 0o002)
 _PROMPT_BAD = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
 
@@ -524,6 +541,7 @@ def build_wsl_grok_ask_plan(
     model: "ModelChoice | None" = None,
     native_structured: tuple[str, str] | None = None,
     resume_session: str | None = None,
+    project_cwd: bool = False,
 ) -> ApprovedExecutionPlan:
     """Text-only single prompt via wsl.exe with the smoke's isolation flags/deny rules.
 
@@ -532,7 +550,10 @@ def build_wsl_grok_ask_plan(
     """
     c = (cwd or "").strip()
     from ..state.paths import is_task_cwd
-    if not (_ASK_CWD.match(c) or is_task_cwd(c)):
+    if project_cwd:
+        if not _project_cwd_ok(c):
+            raise PlanError("ask_cwd_invalid", "project cwd must be an absolute directory owned by this user")
+    elif not (_ASK_CWD.match(c) or is_task_cwd(c)):
         raise PlanError("ask_cwd_invalid", "ask cwd must be a fresh /tmp/gbbb-ask-<random> dir or this user's task directory")
     if isinstance(max_turns, bool) or not isinstance(max_turns, int) or not 1 <= max_turns <= ASK_MAX_TURNS_LIMIT:
         raise PlanError("max_turns_invalid", f"max_turns must be an int 1..{ASK_MAX_TURNS_LIMIT}")

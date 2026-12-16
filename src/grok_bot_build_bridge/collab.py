@@ -1,15 +1,16 @@
 """Bounded Bot ↔ Build task: one JSON call at a time, no Grok config writes.
 
-A task id is the Bot's handle. A Grok session id, when the headless JSON result
-includes one, stays in a private 0600 task file and is not returned. Each model
-call still needs its own dry-run consent token. ``--resume`` is passed only when
-a session id was captured. Whether the installed Grok honors that flag together
-with the deny list is not claimed here; the selected files are packed again on
-every turn so the bridge-controlled context does not depend on resume.
+Grok 1.0.100 binds a headless session to ``--cwd`` and resumes it with
+``--resume <sessionId>``. The bridge does not read ``~/.grok``. A private task
+directory is removed on close. A project task uses the source tree as ``--cwd``
+and close does not delete it. Responses include the session id, a pasteable
+resume command, and a watch command for the bridge event log. Headless grok
+returns one JSON object; that stdout stays the invoke contract. Each model call
+needs its own dry-run consent token. Selected files are packed again every turn.
 
-Follow-up calls do not write the workspace. A reviewed multi-file apply is a
-separate model-free confirmation and is not an atomic transaction. The only
-check command is a fixed catalog entry, never a string from the model.
+Follow-up calls do not write the workspace. A reviewed multi-file apply can
+edit, create, or delete and is not an atomic transaction. The only check
+command is a fixed catalog entry, never a string from the model.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import hashlib
 import hmac
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -30,8 +32,21 @@ from .state.paths import user_config_root
 
 TURNS_MAX_LIMIT = 4
 FILES_MAX = 4
+REJECT_CAP = 3
 REPORT_MAX = 2000
 TASK_TTL_SEC = 24 * 60 * 60
+_DEFAULT_HINTS = {
+    "turn_cap": "Start a new task-open. This task will not call the model again.",
+    "consent_mismatch": "Repeat the dry-run. The consent token binds this call, including timeout_sec.",
+    "task_not_found": "No task file matches this id. Start a new task-open.",
+    "task_expired": "This task is past its lifetime. Start a new task-open.",
+    "session_unavailable": "Run task-propose to start a fresh session, or start a new task-open.",
+    "proposal_missing": "Run task-propose with save_proposal on the execute call before task-apply.",
+    "executable_changed": "The grok path no longer points at the pinned binary. Start a new task-open.",
+    "model_call_gated": "Set allow_model_call to true on the execute call.",
+    "send_not_confirmed": "Copy confirm_send from the dry-run response.",
+    "reject_cap": "Start a new task-open. Rejected proposals were not counted as turns, but each one called the model.",
+}
 _TASK_RE = __import__("re").compile(r"^[0-9a-f]{16}$")
 _CWD_RE = __import__("re").compile(r"^/tmp/gbbb-ask-[a-f0-9]{16}$")
 _CHECK_RUNNER: Callable | None = None
@@ -41,6 +56,8 @@ _PROBE_RUNNER: Callable | None = None
 class CollabError(Exception):
     def __init__(self, code: str, message: str, **extra: Any):
         super().__init__(message)
+        if "hint" not in extra and code in _DEFAULT_HINTS:
+            extra["hint"] = _DEFAULT_HINTS[code]
         self.code, self.message, self.extra = code, message, extra
 
 
@@ -141,7 +158,91 @@ def _public(doc: dict, *, report: bool) -> dict[str, Any]:
         body["report"] = doc["report"]
     else:
         body["report_present"] = bool(doc.get("report"))
+    body["workdir"] = doc.get("workdir") or "private"
+    resume = _human_resume(doc)
+    if resume:
+        body["grok_session_id"] = doc["session_id"]
+        body["human_resume"] = resume
+    watch = _human_watch(doc.get("task_id"))
+    if watch:
+        body["human_watch"] = watch
     return body
+
+
+def _human_resume(doc: dict) -> dict[str, Any] | None:
+    session_id = doc.get("session_id")
+    cwd = doc.get("session_cwd")
+    executable = doc.get("executable")
+    model = (doc.get("model") or {}).get("id")
+    if not all(isinstance(value, str) and value for value in (session_id, cwd, executable, model)):
+        return None
+    argv = [executable, "--cwd", cwd, "--model", model, "--resume", session_id]
+    return {"cwd": cwd, "model": model, "argv": argv,
+            "paste": " ".join(shlex.quote(part) for part in argv)}
+
+
+def _human_watch(task_id: Any) -> dict[str, Any] | None:
+    if not isinstance(task_id, str) or not task_id:
+        return None
+    exe = sys.argv[0] if sys.argv and str(sys.argv[0]).startswith("/") else "grok-bot-build-bridge"
+    argv = [exe, "watch", "--follow", task_id]
+    return {"argv": argv, "paste": " ".join(shlex.quote(part) for part in argv)}
+
+
+def _trusted_project(path: str) -> str:
+    from .runner.plan import _project_cwd_ok
+    if not isinstance(path, str):
+        raise CollabError("field_invalid", "project directory must be an absolute directory owned by this user")
+    full = os.path.abspath(path)
+    if not _project_cwd_ok(full):
+        raise CollabError("field_invalid", "project directory must be an absolute directory owned by this user")
+    return full
+
+
+def _session_token(value: Any) -> str:
+    from .runner.grok_result import _SESSION_RE
+    if not isinstance(value, str) or not _SESSION_RE.fullmatch(value):
+        raise CollabError("field_invalid", "session id must be a short token")
+    return value
+
+
+def _rel_list(value: Any, label: str) -> list[str]:
+    from .repo_plan import PlanRefused, normalize_selection
+    if not isinstance(value, list) or len(value) > FILES_MAX or not all(isinstance(item, str) for item in value):
+        raise CollabError("field_invalid", f"{label} must be 0..{FILES_MAX} relative paths")
+    out: list[str] = []
+    for item in value:
+        try:
+            rel = normalize_selection(item)
+        except PlanRefused as exc:
+            raise CollabError(exc.code, exc.message) from None
+        if rel in out:
+            raise CollabError("field_invalid", f"duplicate {label} path")
+        out.append(rel)
+    return out
+
+
+def _path_state(source: str, rel: str, *, want: str) -> None:
+    cur = os.path.abspath(source)
+    parts = rel.split("/")
+    for index, part in enumerate(parts):
+        nxt = os.path.join(cur, part)
+        last = index == len(parts) - 1
+        try:
+            st = os.lstat(nxt)
+        except OSError:
+            if last and want == "absent":
+                return
+            raise CollabError("field_invalid", "path is not available") from None
+        if stat.S_ISLNK(st.st_mode):
+            raise CollabError("symlink", "symlinks are refused")
+        if last and want == "absent":
+            raise CollabError("field_invalid", "create path already exists")
+        if last and not stat.S_ISREG(st.st_mode):
+            raise CollabError("field_invalid", "path is not a regular file")
+        if not last and not stat.S_ISDIR(st.st_mode):
+            raise CollabError("field_invalid", "a parent is not a directory")
+        cur = nxt
 
 
 def _flag(obj: dict, name: str) -> bool:
@@ -214,15 +315,15 @@ def make_task_cwd(task_id: str) -> str:
 
 
 def _replace_session_cwd(doc: dict) -> str:
-    """Drop the resumed Grok session and allocate a new private directory.
-
-    The task id and turn count stay. The old directory is removed after the
-    task file points at the new one.
-    """
+    """Drop --resume after a rejected proposal. Never delete a project directory."""
     import secrets
+    doc["rejected_streak"] = int(doc.get("rejected_streak") or 0) + 1
+    doc["session_id"] = None
+    if doc.get("workdir") == "project":
+        _write_task(doc)
+        return str(doc.get("session_cwd") or "")
     old = doc.get("session_cwd")
     fresh = make_task_cwd(secrets.token_hex(8))
-    doc["session_id"] = None
     doc["session_cwd"] = fresh
     _write_task(doc)
     if old != fresh:
@@ -280,6 +381,11 @@ def _cwd_missing(message: str, **extra: Any) -> None:
 
 def _task_cwd(doc: dict) -> str:
     path = doc.get("session_cwd")
+    if doc.get("workdir") == "project":
+        try:
+            return _trusted_project(path if isinstance(path, str) else "")
+        except CollabError:
+            _cwd_missing("The project directory is not usable.")
     if not _cwd_owned(path):
         _cwd_missing("The task directory is gone.")
     try:
@@ -360,17 +466,21 @@ def _fail_result(res: dict) -> None:
 
 
 def _run_model(executable: str, prompt: str, choice, *, resume: str | None, show: bool,
-               timeout_sec: float, cwd: str | None, keep_cwd: bool
+               timeout_sec: float, cwd: str | None, keep_cwd: bool, project_cwd: bool = False,
+               task_id: str | None = None, op: str = "task"
                ) -> tuple[dict, str | None, str, str, str]:
     from .runner import posix_local as PL
+    from .session_watch import append_event
     created = cwd is None
     if created:
         cwd = PL.make_private_cwd()
+    if task_id:
+        append_event(task_id, "turn_start", op=op, resume=bool(resume))
     try:
         PL.validate_executable(executable)
         plan = PL.build_local_plan(
             grok_path=executable, cwd=cwd, prompt=prompt, model=choice, max_turns=1,
-            timeout_sec=timeout_sec, resume_session=resume)
+            timeout_sec=timeout_sec, resume_session=resume, project_cwd=project_cwd)
     except PL.RunnerError as exc:
         if created:
             PL._cleanup_cwd(cwd)
@@ -382,6 +492,10 @@ def _run_model(executable: str, prompt: str, choice, *, resume: str | None, show
     res = PL.run_local(plan, capture_text=True, capture_session=True, keep_cwd=True)
     session = res.pop("captured_session", None)
     text = res.pop("captured_text", None) or ""
+    if task_id:
+        excerpt, _cut = sanitize_display_text(text)
+        append_event(task_id, "model_done", op=op, status=str(res.get("status") or ""),
+                     text=excerpt[:400])
     res.pop("captured_meta", None)
     res.pop("structured_state", None)
     res.pop("structured_value", None)
@@ -396,14 +510,14 @@ def _run_model(executable: str, prompt: str, choice, *, resume: str | None, show
 
 
 def _open_binding(executable: str, choice, files: list[str], goal: str, turns_max: int, prompt: str,
-                  timeout_sec: float) -> dict:
+                  timeout_sec: float, workdir: str, adopt: str | None) -> dict:
     return {
         "op": "task-open", "executable": executable,
         "executable_realpath": os.path.realpath(executable),
         "model_id": choice.model_id, "expect_usage_keys": list(choice.expect_usage_keys),
         "files": files, "goal_sha256": hashlib.sha256(goal.encode()).hexdigest(),
         "turns_max": turns_max, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
-        "timeout_sec": timeout_sec, "max_turns": 1,
+        "timeout_sec": timeout_sec, "max_turns": 1, "workdir": workdir, "adopt_session": adopt,
     }
 
 
@@ -418,9 +532,17 @@ def task_open(obj: dict) -> tuple[dict, int]:
     choice = _choice(obj["model"])
     timeout_sec = _timeout_of(obj, choice)
     show = bool(obj.get("show_report"))
+    workdir = obj.get("workdir", "private")
+    if workdir not in ("private", "project"):
+        raise CollabError("field_invalid", "workdir must be private or project")
+    adopt = _session_token(obj["adopt_session"]) if "adopt_session" in obj else None
+    if adopt and workdir != "project":
+        raise CollabError("field_invalid", "adopt_session requires workdir project")
+    if workdir == "project":
+        _trusted_project(obj["source"])
     key, created = load_or_create_consent_key(str(user_config_root() / "consent.key"))
     prompt, context = _pack(obj["source"], files, "Task. Do not edit files or claim that you did.\n" + goal, key)
-    binding = _open_binding(executable, choice, files, goal, turns_max, prompt, timeout_sec)
+    binding = _open_binding(executable, choice, files, goal, turns_max, prompt, timeout_sec, workdir, adopt)
     token = _token(key, binding)
     if not execute:
         return {"schema": "gbbb.invoke/v1", "op": "task-open", "mode": "dry_run", "model_call": False,
@@ -430,15 +552,21 @@ def task_open(obj: dict) -> tuple[dict, int]:
     if obj.get("confirm_send") != token:
         raise CollabError("consent_mismatch", "token does not match this task open")
     import secrets
+    from .session_watch import delete_log
     task_id = secrets.token_hex(8)
-    cwd = make_task_cwd(task_id)
+    project = workdir == "project"
+    cwd = _trusted_project(obj["source"]) if project else make_task_cwd(task_id)
     try:
         res, session, _raw, report, cwd = _run_model(
-            executable, prompt, choice, resume=None, show=show, timeout_sec=timeout_sec,
-            cwd=cwd, keep_cwd=True)
+            executable, prompt, choice, resume=adopt, show=show, timeout_sec=timeout_sec,
+            cwd=cwd, keep_cwd=True, project_cwd=project, task_id=task_id, op="task-open")
     except CollabError:
-        _remove_cwd(cwd)
+        if not project:
+            _remove_cwd(cwd)
+        delete_log(task_id)
         raise
+    if not session and adopt:
+        session = adopt
     doc = {
         "schema": "gbbb.task/v1", "task_id": task_id, "source": obj["source"], "files": files,
         "goal_sha256": binding["goal_sha256"], "executable": executable,
@@ -447,6 +575,7 @@ def task_open(obj: dict) -> tuple[dict, int]:
                   "expect_usage_keys": list(choice.expect_usage_keys)},
         "turns_used": 1, "turns_max": turns_max, "timeout_sec": timeout_sec,
         "session_id": session, "session_cwd": cwd, "created_at": time.time(),
+        "workdir": workdir, "keep_session": project, "rejected_streak": 0,
         "phase": "open" if session else "no_session", "report": report, "proposal": None,
     }
     _write_task(doc)
@@ -509,7 +638,8 @@ def task_continue(obj: dict) -> tuple[dict, int]:
         raise CollabError("consent_mismatch", "token does not match this follow-up")
     res, session, _raw, report, _cwd = _run_model(
         doc["executable"], prompt, choice, resume=doc["session_id"], show=show,
-        timeout_sec=timeout_sec, cwd=cwd, keep_cwd=True)
+        timeout_sec=timeout_sec, cwd=cwd, keep_cwd=True,
+        project_cwd=doc.get("workdir") == "project", task_id=doc["task_id"], op="task-continue")
     doc["turns_used"] += 1
     if session:
         doc["session_id"] = session
@@ -532,9 +662,19 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     doc = _read_task(obj.get("task_id"))
     _turn_room(doc)
     _task_cwd(doc)
-    files = _files(obj["files"]) if "files" in obj else list(doc["files"])
+    files = _rel_list(obj.get("files"), "files") if "files" in obj else list(doc["files"])
     if any(path not in doc["files"] for path in files):
         raise CollabError("field_invalid", "propose files must be part of the task selection")
+    create = _rel_list(obj.get("create"), "create") if "create" in obj else []
+    delete = _rel_list(obj.get("delete"), "delete") if "delete" in obj else []
+    if len(files) + len(create) > FILES_MAX or not (files or create or delete):
+        raise CollabError("field_invalid", f"propose covers 1..{FILES_MAX} edit, create, or delete paths")
+    if set(files) & set(create) or set(create) & set(delete) or set(files) & set(delete):
+        raise CollabError("field_invalid", "edit, create, and delete paths must be distinct")
+    for rel in create:
+        _path_state(doc["source"], rel, want="absent")
+    for rel in delete:
+        _path_state(doc["source"], rel, want="file")
     instruction = _text(obj.get("instruction"), "instruction")
     fmt = obj.get("replacement_format", "json-v1")
     if fmt != "json-v1":
@@ -548,75 +688,94 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     choice = _choice(doc["model"])
     timeout_sec = _timeout_of(obj, choice)
     _same_binary(doc)
+    if int(doc.get("rejected_streak") or 0) >= REJECT_CAP:
+        raise CollabError("reject_cap", "too many rejected proposals in a row")
     key, _created = load_or_create_consent_key(str(user_config_root() / "consent.key"))
-    try:
-        packed, texts, _skipped = stage_proposal(doc["source"], files, instruction, key, fmt)
-    except (ContextError, SnapshotError) as exc:
-        raise CollabError(exc.code, exc.message) from None
-    except OSError:
-        raise CollabError("io_error", "unexpected OSError (details withheld: may contain paths)") from None
-    bases = dict(texts)
+    model_files = list(files) + list(create)
+    packed = None
+    texts: dict[str, str] = {}
+    if model_files:
+        try:
+            packed, texts, _skipped = stage_proposal(
+                doc["source"], files, instruction, key, fmt, create=create)
+        except (ContextError, SnapshotError) as exc:
+            raise CollabError(exc.code, exc.message) from None
+        except OSError:
+            raise CollabError("io_error", "unexpected OSError (details withheld: may contain paths)") from None
+        texts = dict(texts)
+    bases = {path: texts.get(path, "") for path in model_files}
+    prompt_hash = hashlib.sha256(packed.prompt.encode()).hexdigest() if packed else hashlib.sha256(b"").hexdigest()
     binding = {
-        "op": "task-propose", "task_id": doc["task_id"], "files": files, "format": fmt,
+        "op": "task-propose", "task_id": doc["task_id"], "files": files, "create": create,
+        "delete": delete, "format": fmt,
         "instruction_sha256": hashlib.sha256(instruction.encode()).hexdigest(),
-        "prompt_sha256": hashlib.sha256(packed.prompt.encode()).hexdigest(),
-        "timeout_sec": timeout_sec, "max_turns": 1,
+        "prompt_sha256": prompt_hash, "timeout_sec": timeout_sec, "max_turns": 1,
         "executable": doc["executable"], "executable_realpath": doc.get("executable_realpath"),
     }
     token = _token(key, binding)
     if not execute:
         return {"schema": "gbbb.invoke/v1", "op": "task-propose", "mode": "dry_run", "model_call": False,
                 "task_id": doc["task_id"], "consent_token": token, "source_writes": False,
-                "proposal_saved": False}, 0
+                "proposal_saved": False, "create": create, "delete": delete}, 0
     if obj.get("confirm_send") != token:
         raise CollabError("consent_mismatch", "token does not match this propose")
-    res, session, raw, _shown, _cwd = _run_model(
-        doc["executable"], packed.prompt, choice, resume=doc.get("session_id"), show=False,
-        timeout_sec=timeout_sec, cwd=doc.get("session_cwd"), keep_cwd=True)
-    from .proposal import ProposalError, parse_proposal
-    try:
-        proposed = parse_proposal(raw, files, fmt=fmt, nonce="")
-    except ProposalError as exc:
-        _replace_session_cwd(doc)
-        if exc.code == "proposal_chatter":
-            hint = ("This rejected proposal did not count toward turns_max. "
-                    "The next task-propose starts a fresh Grok session in this same task. "
-                    "The task id is unchanged.")
-        else:
-            hint = ("This rejected proposal did not count toward turns_max. "
-                    "The next task-propose starts a fresh Grok session in this same task.")
-        raise CollabError(exc.code, exc.message, hint=hint,
-                          turns_used=doc["turns_used"], turns_max=doc["turns_max"]) from None
-    doc["turns_used"] += 1
-    if isinstance(session, str) and session:
-        doc["session_id"] = session
-    ptoken = proposal_token(key, files, bases, proposed, fmt=fmt)
+    from .session_watch import append_event
+    proposed: dict[str, str] = {}
+    res: dict[str, Any] = {"status": "succeeded"}
+    if model_files:
+        res, session, raw, _shown, _cwd = _run_model(
+            doc["executable"], packed.prompt, choice, resume=doc.get("session_id"), show=False,
+            timeout_sec=timeout_sec, cwd=doc.get("session_cwd"), keep_cwd=True,
+            project_cwd=doc.get("workdir") == "project", task_id=doc["task_id"], op="task-propose")
+        from .proposal import ProposalError, parse_proposal
+        try:
+            proposed = parse_proposal(raw, model_files, fmt=fmt, nonce="")
+        except ProposalError as exc:
+            _replace_session_cwd(doc)
+            append_event(doc["task_id"], "proposal_rejected", code=exc.code)
+            if exc.code == "proposal_chatter":
+                hint = ("This rejected proposal did not count toward turns_max. "
+                        "The next task-propose starts a fresh Grok session in this same task. "
+                        "The task id is unchanged.")
+            else:
+                hint = ("This rejected proposal did not count toward turns_max. "
+                        "The next task-propose starts a fresh Grok session in this same task.")
+            raise CollabError(exc.code, exc.message, hint=hint,
+                              turns_used=doc["turns_used"], turns_max=doc["turns_max"]) from None
+        doc["turns_used"] += 1
+        doc["rejected_streak"] = 0
+        if isinstance(session, str) and session:
+            doc["session_id"] = session
+        append_event(doc["task_id"], "proposal_accepted", paths=model_files)
+    ptoken = proposal_token(
+        key, model_files, bases, proposed, fmt=fmt) if model_files else "delete-only"
     saved = None
-    if save:
+    if save or delete:
         saved = {
-            "format": fmt, "token": ptoken, "files": files,
-            "base_sha256": [hashlib.sha256(bases[path].encode()).hexdigest() for path in files],
-            "bases": {path: bases[path] for path in files},
-            "proposed": {path: proposed[path] for path in files},
+            "format": fmt, "token": ptoken, "files": model_files, "creates": create, "deletes": delete,
+            "base_sha256": [hashlib.sha256(bases.get(path, "").encode()).hexdigest() for path in model_files],
+            "bases": {path: bases.get(path, "") for path in model_files},
+            "proposed": {path: proposed[path] for path in model_files},
         }
-        doc["proposal"] = saved
-        doc["phase"] = "proposal_ready"
+        if save or delete:
+            doc["proposal"] = saved
+            doc["phase"] = "proposal_ready"
     _write_task(doc)
     body = _public(doc, report=False)
-    body.update(mode="execute", model_call=True, op="task-propose", proposal_saved=bool(saved),
-                proposal_token=ptoken, source_writes=False,
+    body.update(mode="execute", model_call=bool(model_files), op="task-propose", proposal_saved=bool(saved),
+                proposal_token=ptoken, source_writes=False, create=create, delete=delete,
                 result_status=res.get("status"), model_identity=res.get("model_identity"),
-                base_sha256=[hashlib.sha256(bases[path].encode()).hexdigest() for path in files])
+                base_sha256=[hashlib.sha256(bases.get(path, "").encode()).hexdigest() for path in model_files])
     if res.get("reported_usage_keys"):
         body["reported_usage_keys"] = res["reported_usage_keys"]
-    if ret:
+    if ret and model_files:
         body["replacement"] = {
             "schema": "gbbb.file_replacements/v1",
-            "files": [{"path": path, "content": proposed[path]} for path in files],
+            "files": [{"path": path, "content": proposed[path]} for path in model_files],
         }
-    if show:
+    if show and model_files:
         from .proposal import review
-        body["proposal"] = review(files, bases, proposed, key, show=True, fmt=fmt)
+        body["proposal"] = review(model_files, bases, proposed, key, show=True, fmt=fmt)
         body["proposal"].pop("stored", None)
     return body, 0
 
@@ -634,14 +793,18 @@ def task_apply(obj: dict) -> tuple[dict, int]:
             source=doc["source"], replacements=replacements, key=key,
             base_sha256=saved["base_sha256"], proposal_token=saved["token"],
             replacement_format=saved["format"], show_diff=_flag(obj, "show_diff"),
-            confirm_apply=obj.get("confirm_apply"))
+            confirm_apply=obj.get("confirm_apply"),
+            creates=list(saved.get("creates") or []), deletes=list(saved.get("deletes") or []))
     except ApplyError as exc:
         raise CollabError(exc.code, exc.message) from None
     body["task_id"] = doc["task_id"]
     if body.get("applied") and obj.get("confirm_apply"):
+        from .session_watch import append_event
         doc["phase"] = "applied"
         doc["proposal"] = None
         _write_task(doc)
+        append_event(doc["task_id"], "apply", written=body.get("files_written") or [],
+                     created=body.get("files_created") or [], deleted=body.get("files_deleted") or [])
     return body, code
 
 
@@ -757,19 +920,85 @@ def run_task(obj: dict) -> tuple[dict, int]:
         return task_check(obj)
     if op == "task-close":
         return task_close(obj)
+    if op == "task-list":
+        return task_list(obj)
+    if op == "task-adopt":
+        return task_adopt(obj)
     raise CollabError("schema_invalid", "unknown task op")
 
 
 def task_close(obj: dict) -> tuple[dict, int]:
+    from .session_watch import append_event, delete_log
     doc = _read_task(obj.get("task_id"))
+    keep = doc.get("workdir") == "project" or _flag(obj, "keep_session")
+    if keep:
+        doc["phase"] = "closed"
+        doc["keep_session"] = True
+        _write_task(doc)
+        append_event(doc["task_id"], "closed", kept=True)
+        body = _public(doc, report=False)
+        body.update(phase="closed", stored_task=True, session_kept=True, model_call=False, source_writes=False)
+        return body, 0
     _remove_cwd(doc.get("session_cwd"))
+    delete_log(doc["task_id"])
     path = _tasks_dir() / f"{doc['task_id']}.json"
     try:
         os.unlink(path)
     except OSError:
         raise CollabError("io_error", "the task file could not be removed") from None
     return {"schema": "gbbb.task_report/v1", "task_id": doc["task_id"], "phase": "closed",
-            "has_session": False, "model_call": False, "source_writes": False, "stored_task": False}, 0
+            "has_session": False, "model_call": False, "source_writes": False, "stored_task": False,
+            "session_kept": False}, 0
+
+
+def task_list(_obj: dict) -> tuple[dict, int]:
+    rows = []
+    root = _tasks_dir()
+    for name in sorted(os.listdir(root)):
+        if not name.endswith(".json"):
+            continue
+        task_id = name[:-5]
+        if not _TASK_RE.fullmatch(task_id):
+            continue
+        try:
+            doc = _read_task(task_id)
+        except CollabError:
+            continue
+        rows.append(_public(doc, report=False))
+        if len(rows) >= 32:
+            break
+    return {"schema": "gbbb.invoke/v1", "op": "task-list", "model_call": False,
+            "source_writes": False, "tasks": rows}, 0
+
+
+def task_adopt(obj: dict) -> tuple[dict, int]:
+    """Store a session id the human resumed in the Grok CLI. No model call."""
+    doc = _read_task(obj.get("task_id"))
+    session_id = _session_token(obj.get("session_id"))
+    _task_cwd(doc)
+    execute = _flag(obj, "execute")
+    if execute and "confirm_send" not in obj:
+        raise CollabError("send_not_confirmed", "real call requires confirm_send from the dry-run")
+    if not execute and "confirm_send" in obj:
+        raise CollabError("field_invalid", "confirm_send requires execute")
+    key, _created = load_or_create_consent_key(str(user_config_root() / "consent.key"))
+    binding = {"op": "task-adopt", "task_id": doc["task_id"], "session_id": session_id,
+               "cwd": doc.get("session_cwd")}
+    token = _token(key, binding)
+    if not execute:
+        return {"schema": "gbbb.invoke/v1", "op": "task-adopt", "mode": "dry_run", "model_call": False,
+                "task_id": doc["task_id"], "consent_token": token, "source_writes": False}, 0
+    if obj.get("confirm_send") != token:
+        raise CollabError("consent_mismatch", "token does not match this adopt")
+    doc["session_id"] = session_id
+    if doc.get("phase") in {"closed", "no_session"}:
+        doc["phase"] = "open"
+    _write_task(doc)
+    from .session_watch import append_event
+    append_event(doc["task_id"], "adopt", session="set")
+    body = _public(doc, report=False)
+    body.update(mode="execute", model_call=False, op="task-adopt", source_writes=False)
+    return body, 0
 
 
 def invoke_plan(*, live: bool, grok: str | None = None) -> dict[str, Any]:

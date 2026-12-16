@@ -1,4 +1,4 @@
-# Task collaboration (0.40.0)
+# Task collaboration (0.41.0)
 
 `invoke` can carry a short coding task across more than one call. Each call is one JSON object on stdin and one JSON object on stdout. A long task is `task-open`, then `task-status` / `task-continue` / `task-propose` / `task-apply` / `task-check`. Nothing here opens a port or edits Grok's configuration. Install and the setup report are in `docs/SETUP.md`.
 
@@ -52,7 +52,30 @@ Required: `task_id`, `check`. The only catalog id is `pytest-quiet`. Execute fir
 
 ## `task-close`
 
-Required: `task_id`. Removes the private working directory and the task file, including the stored session id. No model call.
+Required: `task_id`. Optional `keep_session`. A private task removes its directory, its event log, and the task file. A `project` task keeps the directory, the session id, the event log, and the task file. `keep_session: true` does the same for a private task. No model call.
+
+## Watch, resume, and adopt
+
+Headless Grok 1.0.100 (`--output-format json`) returns one JSON object when the process exits. The bridge keeps that stdout for the invoke contract. There is no verified flag that makes the interactive TUI refresh turns another process appends. The live view is the bridge event log.
+
+`workdir` `project` on `task-open` uses the source directory as `--cwd`. The response includes `grok_session_id`, `human_resume`, and `human_watch`.
+
+```text
+grok-bot-build-bridge watch --follow <task_id>
+'<path-ending-in-grok>' --cwd '<project>' --model '<alias>' --resume '<session-id>'
+```
+
+The watch log is mode 0600 under the user state directory. It records turn start, a bounded model excerpt, proposal accept or reject, and apply paths. It does not record consent tokens or file bytes. Start watch before the next turn to see it as it is written. Then resume the same session in the Grok CLI with `human_resume.paste`. After that, adopt the id the CLI is using:
+
+```json
+{"schema":"gbbb.invoke/v1","op":"task-adopt","task_id":"<task_id>","session_id":"<session-id>"}
+```
+
+Execute repeats that object with `execute` and `confirm_send`. Adopt does not call the model. The next `task-continue` or `task-propose` passes `--resume` in the same project directory.
+
+The consent token binds `timeout_sec`. Changing it between dry-run and execute is `consent_mismatch`. Three rejected proposals in a row are `reject_cap` and do not call the model again. `task-continue` with no session says to `task-propose` or `task-open`. `task-list` returns up to 32 tasks, including a kept project session.
+
+`task-propose` may set `create` to relative paths that do not exist and `delete` to existing files. Both are in the reviewed preview. Confirm creates a mode `0644` file or unlinks the named file. The set is not atomic. `files` may be `[]` when the call only creates or deletes.
 
 ## Display flags
 

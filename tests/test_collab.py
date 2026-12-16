@@ -115,7 +115,9 @@ def test_task_round_trip_and_setup(monkeypatch, tmp_path, capsys):
     code, task = _run(sent, capsys)
     blob = json.dumps(task)
     assert code == 0 and task["has_session"] is True and task["turn"] == 1
-    assert "sess-demo-1" not in blob and task["source_writes"] is False
+    assert task["grok_session_id"] == "sess-demo-1"
+    assert task["human_resume"]["argv"][-2:] == ["--resume", "sess-demo-1"]
+    assert "watch" in task["human_watch"]["paste"] and task["source_writes"] is False
     assert {path.name: path.read_bytes() for path in src.iterdir()} == before
     task_file = tmp_path / "config" / "grok-bot-build-bridge" / "tasks" / f"{task['task_id']}.json"
     assert stat.S_IMODE(task_file.stat().st_mode) == 0o600
@@ -126,7 +128,7 @@ def test_task_round_trip_and_setup(monkeypatch, tmp_path, capsys):
     assert stat.S_IMODE(os.stat(session_cwd).st_mode) == 0o700
     assert open(os.path.join(session_cwd, "kept.txt")).read() == "1"
     code, status = _run({"schema": "gbbb.invoke/v1", "op": "task-status", "task_id": task["task_id"]}, capsys)
-    assert code == 0 and status["phase"] == "open" and "sess-demo-1" not in json.dumps(status)
+    assert code == 0 and status["phase"] == "open" and status["grok_session_id"] == "sess-demo-1"
     follow = {"schema": "gbbb.invoke/v1", "op": "task-continue", "task_id": task["task_id"],
               "follow_up": "What remains?"}
     code, cdry = _run(follow, capsys)
@@ -491,6 +493,133 @@ def test_chatter_rejection_starts_a_fresh_session(monkeypatch, tmp_path, capsys)
     assert propose_rows[0]["resume"] is True and propose_rows[0]["cwd"] == original_cwd
     assert propose_rows[1]["resume"] is False and propose_rows[1]["cwd"] == stored["session_cwd"]
     assert json.loads(task_file.read_text())["session_id"] == "sess-fresh"
+
+
+def test_project_watch_resume_and_adopt(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    log = tmp_path / "calls.jsonl"
+    dummy = tmp_path / "bin" / "grok"
+    dummy.parent.mkdir()
+    dummy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys\n"
+        f"log = {str(log)!r}\n"
+        "cwd = sys.argv[sys.argv.index('--cwd') + 1]\n"
+        "resume = sys.argv[sys.argv.index('--resume') + 1] if '--resume' in sys.argv else ''\n"
+        "open(log, 'a').write(json.dumps({'cwd': cwd, 'resume': resume}) + '\\n')\n"
+        "print(json.dumps({'stopReason': 'end_turn', 'num_turns': 1,\n"
+        " 'usage': {'input_tokens': 1, 'output_tokens': 1},\n"
+        " 'modelUsage': {'provider-model-id': {}}, 'sessionId': 'sess-demo-1',\n"
+        " 'text': 'Turn 1. No files edited.'}))\n")
+    dummy.chmod(0o755)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Explain add.", "turns_max": 3,
+        "workdir": "project",
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    assert code == 0 and task["human_resume"]["cwd"] == str(src), task
+    assert "watch" in task["human_watch"]["paste"] and task["task_id"] in task["human_watch"]["paste"]
+    from grok_bot_build_bridge.cli import main
+    assert main(["watch", task["task_id"]]) == 0
+    watched = capsys.readouterr().out
+    assert "turn_start" in watched and "model_done" in watched
+    code, closed = _run({"schema": "gbbb.invoke/v1", "op": "task-close", "task_id": task["task_id"]}, capsys)
+    assert closed["session_kept"] is True and os.path.isdir(src)
+    code, listed = _run({"schema": "gbbb.invoke/v1", "op": "task-list"}, capsys)
+    assert listed["tasks"][0]["grok_session_id"] == "sess-demo-1"
+    adopt = {"schema": "gbbb.invoke/v1", "op": "task-adopt", "task_id": task["task_id"],
+             "session_id": "sess-human-1"}
+    code, adry = _run(adopt, capsys)
+    code, adopted = _run(dict(adopt, execute=True, confirm_send=adry["consent_token"]), capsys)
+    assert adopted["grok_session_id"] == "sess-human-1"
+    follow = {"schema": "gbbb.invoke/v1", "op": "task-continue", "task_id": task["task_id"],
+              "follow_up": "Continue."}
+    code, cdry = _run(follow, capsys)
+    code, cont = _run(dict(follow, execute=True, allow_model_call=True, confirm_send=cdry["consent_token"]), capsys)
+    assert code == 0, cont
+    last = json.loads(log.read_text().splitlines()[-1])
+    assert last["cwd"] == str(src) and last["resume"] == "sess-human-1"
+
+
+def test_reject_cap_and_continue_hint(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    calls = tmp_path / "n"
+    dummy = tmp_path / "bin" / "grok"
+    dummy.parent.mkdir()
+    dummy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, os, sys\n"
+        f"p = {str(calls)!r}\n"
+        "n = int(open(p).read()) if os.path.exists(p) else 0\n"
+        "open(p, 'w').write(str(n + 1))\n"
+        "prompt = sys.argv[sys.argv.index('--single') + 1]\n"
+        "text = '```\\nnope\\n```' if 'You propose' in prompt else 'Turn 1.'\n"
+        "print(json.dumps({'stopReason': 'end_turn', 'num_turns': 1,\n"
+        " 'usage': {'input_tokens': 1, 'output_tokens': 1},\n"
+        " 'modelUsage': {'provider-model-id': {}}, 'sessionId': 'sess-demo-1', 'text': text}))\n")
+    dummy.chmod(0o755)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Explain add.", "turns_max": 4,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+               "instruction": "Change the file.", "files": ["calc.py"]}
+    code, pdry = _run(propose, capsys)
+    code, rejected = _run(dict(propose, execute=True, allow_model_call=True,
+                               confirm_send=pdry["consent_token"]), capsys)
+    assert rejected["error"]["code"] == "proposal_chatter"
+    follow = {"schema": "gbbb.invoke/v1", "op": "task-continue", "task_id": task["task_id"],
+              "follow_up": "Continue."}
+    code, err = _run(follow, capsys)
+    assert err["error"]["code"] == "session_unavailable" and "task-propose" in err["error"]["hint"]
+    for _ in range(2):
+        code, pdry = _run(propose, capsys)
+        code, rejected = _run(dict(propose, execute=True, allow_model_call=True,
+                                   confirm_send=pdry["consent_token"]), capsys)
+        assert rejected["error"]["code"] == "proposal_chatter"
+    before = int(calls.read_text())
+    code, capped = _run(propose, capsys)
+    assert capped["error"]["code"] == "reject_cap" and int(calls.read_text()) == before
+
+
+def test_create_and_delete_are_reviewed(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    dummy, _calls = _dummy(tmp_path)
+    created = json.dumps({
+        "schema": "gbbb.file_replacements/v1",
+        "files": [{"path": "new.txt", "content": "hello\n"}],
+    })
+    dummy.write_text(dummy.read_text().replace(
+        "if 'You propose' in prompt:\n",
+        "if 'You propose' in prompt:\n    base['text'] = " + json.dumps(created) + "\n"
+        "    print(json.dumps(base))\n    raise SystemExit\n"))
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["extra.py"], "goal": "Add a file.", "turns_max": 2,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+               "instruction": "Add new.txt and remove extra.py.", "files": [],
+               "create": ["new.txt"], "delete": ["extra.py"], "save_proposal": True}
+    code, pdry = _run({k: v for k, v in propose.items() if k != "save_proposal"}, capsys)
+    code, prop = _run(dict(propose, execute=True, allow_model_call=True, confirm_send=pdry["consent_token"]), capsys)
+    assert code == 0 and prop["proposal_saved"] is True, prop
+    apply = {"schema": "gbbb.invoke/v1", "op": "task-apply", "task_id": task["task_id"]}
+    code, preview = _run(apply, capsys)
+    assert preview["source_writes"] is False and preview["files_created"] == ["new.txt"]
+    assert preview["files_deleted"] == ["extra.py"] and (src / "extra.py").is_file()
+    code, done = _run(dict(apply, confirm_apply=preview["apply_token"]), capsys)
+    assert code == 0 and (src / "new.txt").read_text() == "hello\n", done
+    assert stat.S_IMODE((src / "new.txt").stat().st_mode) == 0o644
+    assert not (src / "extra.py").exists()
 
 
 def test_version_flag():
