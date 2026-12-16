@@ -161,7 +161,16 @@ def _public(doc: dict, *, report: bool) -> dict[str, Any]:
         body["report_present"] = bool(doc.get("report"))
     body["workdir"] = doc.get("workdir") or "private"
     if isinstance(doc.get("turn_state"), dict):
-        body["turn_state"] = {"op": doc["turn_state"].get("op"), "status": doc["turn_state"].get("status")}
+        state = doc["turn_state"]
+        shown = {"op": state.get("op"), "status": state.get("status")}
+        if isinstance(state.get("pid"), int) and not isinstance(state.get("pid"), bool):
+            shown["pid"] = state["pid"]
+        if isinstance(state.get("pid_start"), str) and state.get("pid_start"):
+            shown["pid_start"] = state["pid_start"]
+        since = state.get("since")
+        if isinstance(since, (int, float)) and not isinstance(since, bool):
+            shown["since"] = since
+        body["turn_state"] = shown
         body["result_ready"] = _spool_ready(doc.get("task_id"))
     resume = _human_resume(doc)
     if resume:
@@ -731,6 +740,7 @@ def task_open(obj: dict) -> tuple[dict, int]:
         if not project:
             _remove_cwd(cwd)
         delete_log(task_id)
+        _drop_spool(task_id)
         raise
     if not session and adopt:
         session = adopt
@@ -747,6 +757,7 @@ def task_open(obj: dict) -> tuple[dict, int]:
         "phase": "open" if session else "no_session", "report": report, "proposal": None,
     }
     _write_task(doc)
+    _drop_spool(task_id)
     body = _public(doc, report=show)
     body.update(mode="execute", model_call=True, result_status=res.get("status"),
                 model_identity=res.get("model_identity"))
@@ -776,6 +787,161 @@ def _turn_room(doc: dict) -> None:
         raise CollabError("task_expired", "this task is past its lifetime")
     if doc["turns_used"] >= doc["turns_max"]:
         raise CollabError("turn_cap", "the task turn cap is already used")
+
+
+def _drop_spool(task_id: str) -> None:
+    from .session_watch import delete_spool
+    delete_spool(task_id)
+
+
+def _spool_capture(doc: dict, raw: bytes):
+    """Return (summary, text, result) when the spool is a finished Grok object."""
+    from .runner.grok_result import classify, parse_grok_json_result, result_text_meta
+    keys = (doc.get("model") or {}).get("expect_usage_keys") or []
+    expected = tuple(keys) if isinstance(keys, list) and keys else None
+    summary = parse_grok_json_result(raw, expected_models=expected)
+    if summary.parse_status != "ok" or not summary.stop_reason:
+        return None
+    code = classify(summary, require_expected=False)
+    meta = result_text_meta(raw)
+    res = {"status": "succeeded" if code is None else "needs_review", "error_code": code,
+           "model_identity": summary.model_identity}
+    return summary, meta.get("text") or "", res
+
+
+def _complete_continue(doc: dict, text: str, session: str | None, res: dict, *,
+                       show: bool, model_call: bool) -> tuple[dict, int]:
+    doc.pop("turn_state", None)
+    doc["turns_used"] = int(doc.get("turns_used") or 0) + 1
+    if isinstance(session, str) and session:
+        doc["session_id"] = session
+    if doc.get("phase") not in {"applied", "proposal_ready"}:
+        doc["phase"] = "open"
+    shown, _cut = sanitize_display_text(text)
+    if show or not model_call:
+        doc["report"] = shown[:REPORT_MAX]
+    _write_task(doc)
+    _drop_spool(doc["task_id"])
+    body = _public(doc, report=bool(show or not model_call))
+    body.update(mode="execute", model_call=model_call, result_status=res.get("status"),
+                model_identity=res.get("model_identity"))
+    if res.get("reported_usage_keys"):
+        body["reported_usage_keys"] = res["reported_usage_keys"]
+    return body, 0
+
+
+def _complete_propose(doc: dict, text: str, session: str | None, res: dict, state: dict, *,
+                      model_call: bool) -> tuple[dict, int]:
+    """Parse a propose result the same way a live task-propose does."""
+    from .proposal import ProposalError, parse_edits, parse_proposal, proposal_token
+    from .session_watch import append_event
+    files = list(state.get("files") or [])
+    create = list(state.get("create") or [])
+    delete = list(state.get("delete") or [])
+    fmt = state.get("format") or "json-v1"
+    edit_mode = state.get("edit_mode") or "full"
+    instruction = state.get("instruction") or ""
+    bases = dict(state.get("bases") or {})
+    save = bool(state.get("save"))
+    show = bool(state.get("show"))
+    ret = bool(state.get("ret"))
+    model_files = list(files) + list(create)
+    repairs: list[str] = []
+    missing: list[str] = []
+    proposed: dict[str, str] = {}
+    doc.pop("turn_state", None)
+    if model_files:
+        try:
+            if edit_mode == "hunk":
+                proposed = parse_edits(text, model_files, bases, repairs=repairs, missing=missing)
+            else:
+                proposed = parse_proposal(
+                    text, model_files, fmt=fmt, nonce="", repairs=repairs, missing=missing,
+                    read_current=lambda rel: _current_bytes(doc["source"], rel))
+        except ProposalError as exc:
+            _replace_session_cwd(doc)
+            bits = _reply_bits(text)
+            extra = dict(getattr(exc, "extra", {}) or {})
+            extra.update(bits)
+            append_event(doc["task_id"], "proposal_rejected", code=exc.code,
+                         parse_offset=extra.get("parse_offset"), parse_reason=extra.get("parse_reason"),
+                         reply_head=bits["reply_head"], reply_tail=bits["reply_tail"])
+            _drop_spool(doc["task_id"])
+            if exc.code == "proposal_chatter":
+                hint = ("This rejected proposal did not count toward turns_max. "
+                        "The next task-propose starts a fresh Grok session in this same task. "
+                        "The task id is unchanged.")
+            else:
+                hint = ("This rejected proposal did not count toward turns_max. "
+                        "The next task-propose starts a fresh Grok session in this same task.")
+            raise CollabError(exc.code, exc.message, hint=hint,
+                              turns_used=doc["turns_used"], turns_max=doc["turns_max"], **extra) from None
+        model_files = [path for path in model_files if path in proposed]
+        doc["turns_used"] = int(doc.get("turns_used") or 0) + 1
+        doc["rejected_streak"] = 0
+        if isinstance(session, str) and session:
+            doc["session_id"] = session
+        accepted: dict[str, Any] = {"paths": model_files}
+        if repairs:
+            accepted["repairs"] = repairs
+        if missing:
+            accepted["missing"] = missing
+        append_event(doc["task_id"], "proposal_accepted", **accepted)
+    kept_pending: list[str] = []
+    old = doc.get("proposal") if isinstance(doc.get("proposal"), dict) else None
+    if old and save:
+        for path in old.get("files") or []:
+            if path not in model_files and path not in delete and path in (old.get("proposed") or {}):
+                proposed[path] = old["proposed"][path]
+                bases[path] = (old.get("bases") or {}).get(path, "")
+                model_files.append(path)
+                kept_pending.append(path)
+    key, _created = load_or_create_consent_key(str(user_config_root() / "consent.key"))
+    ptoken = proposal_token(
+        key, model_files, bases, proposed, fmt=fmt) if model_files else "delete-only"
+    saved = None
+    if save or delete:
+        saved = {
+            "format": fmt, "token": ptoken, "files": model_files, "creates": create, "deletes": delete,
+            "base_sha256": [hashlib.sha256(bases.get(path, "").encode()).hexdigest() for path in model_files],
+            "bases": {path: bases.get(path, "") for path in model_files},
+            "proposed": {path: proposed[path] for path in model_files},
+            "instruction": instruction, "edit_mode": edit_mode,
+        }
+        doc["proposal"] = saved
+        doc["phase"] = "proposal_ready"
+    _write_task(doc)
+    _drop_spool(doc["task_id"])
+    body = _public(doc, report=False)
+    body.update(mode="execute", model_call=model_call, op="task-propose", proposal_saved=bool(saved),
+                proposal_token=ptoken, source_writes=False, create=create, delete=delete,
+                result_status=res.get("status"), model_identity=res.get("model_identity"),
+                base_sha256=[hashlib.sha256(bases.get(path, "").encode()).hexdigest() for path in model_files],
+                kept_pending=kept_pending, edit_mode=edit_mode)
+    warnings = []
+    if kept_pending:
+        warnings.append("Previously accepted files were missing from this proposal and were kept.")
+    if missing:
+        warnings.append("This proposal covers only some of the requested files.")
+        body["missing_files"] = missing
+        body["hint"] = ("Missing: " + ", ".join(missing) + ". "
+                        "Small local models should be asked for at most 2 files.")
+    if warnings:
+        body["warning"] = " ".join(warnings)
+    if repairs:
+        body["repairs"] = repairs
+    if res.get("reported_usage_keys"):
+        body["reported_usage_keys"] = res["reported_usage_keys"]
+    if ret and model_files:
+        body["replacement"] = {
+            "schema": "gbbb.file_replacements/v1",
+            "files": [{"path": path, "content": proposed[path]} for path in model_files],
+        }
+    if show and model_files:
+        from .proposal import review
+        body["proposal"] = review(model_files, bases, proposed, key, show=True, fmt=fmt)
+        body["proposal"].pop("stored", None)
+    return body, 0
 
 
 def task_continue(obj: dict) -> tuple[dict, int]:
@@ -809,10 +975,10 @@ def task_continue(obj: dict) -> tuple[dict, int]:
                 "timeout_sec": timeout_sec, "context": context}, 0
     if obj.get("confirm_send") != token:
         raise CollabError("consent_mismatch", "token does not match this follow-up")
-    doc["turn_state"] = {"op": "task-continue", "status": "running", "since": time.time()}
+    doc["turn_state"] = {"op": "task-continue", "status": "running", "since": time.time(), "show": show}
     _write_task(doc)
     try:
-        res, session, _raw, report, _cwd = _run_model(
+        res, session, raw, _report, _cwd = _run_model(
             doc["executable"], prompt, choice, resume=doc["session_id"], show=show,
             timeout_sec=timeout_sec, cwd=cwd, keep_cwd=True,
             project_cwd=doc.get("workdir") == "project", task_id=doc["task_id"], op="task-continue",
@@ -820,21 +986,9 @@ def task_continue(obj: dict) -> tuple[dict, int]:
     except CollabError:
         doc.pop("turn_state", None)
         _write_task(doc)
+        _drop_spool(doc["task_id"])
         raise
-    doc.pop("turn_state", None)
-    doc["turns_used"] += 1
-    if session:
-        doc["session_id"] = session
-    if doc.get("phase") not in {"applied", "proposal_ready"}:
-        doc["phase"] = "open"
-    doc["report"] = report or doc.get("report") or ""
-    _write_task(doc)
-    body = _public(doc, report=show)
-    body.update(mode="execute", model_call=True, result_status=res.get("status"),
-                model_identity=res.get("model_identity"))
-    if res.get("reported_usage_keys"):
-        body["reported_usage_keys"] = res["reported_usage_keys"]
-    return body, 0
+    return _complete_continue(doc, raw, session, res, show=show, model_call=True)
 
 
 def task_propose(obj: dict) -> tuple[dict, int]:
@@ -865,6 +1019,9 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     fmt = obj.get("replacement_format", "json-v1")
     if fmt != "json-v1":
         raise CollabError("field_invalid", "task-propose accepts json-v1 in this version")
+    edit_mode = obj.get("edit_mode", "full")
+    if edit_mode not in ("full", "hunk"):
+        raise CollabError("field_invalid", "edit_mode must be full or hunk")
     for name in ("show_proposal", "save_proposal", "return_replacement"):
         if _flag(obj, name) and not execute:
             raise CollabError("field_invalid", f"{name} requires execute")
@@ -887,7 +1044,8 @@ def task_propose(obj: dict) -> tuple[dict, int]:
         try:
             packed, texts, _skipped = stage_proposal(
                 doc["source"], files, instruction, key, fmt, create=create,
-                extra_note="\n".join(notes), context=list(doc.get("context_files") or []))
+                extra_note="\n".join(notes), context=list(doc.get("context_files") or []),
+                edit_mode=edit_mode)
         except (ContextError, SnapshotError) as exc:
             raise CollabError(exc.code, exc.message) from None
         except OSError:
@@ -897,7 +1055,7 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     prompt_hash = hashlib.sha256(packed.prompt.encode()).hexdigest() if packed else hashlib.sha256(b"").hexdigest()
     binding = {
         "op": "task-propose", "task_id": doc["task_id"], "files": files, "create": create,
-        "delete": delete, "format": fmt,
+        "delete": delete, "format": fmt, "edit_mode": edit_mode,
         "instruction_sha256": hashlib.sha256(instruction.encode()).hexdigest(),
         "prompt_sha256": prompt_hash, "timeout_sec": timeout_sec, "max_turns": 1,
         "executable": doc["executable"], "executable_realpath": doc.get("executable_realpath"),
@@ -909,99 +1067,28 @@ def task_propose(obj: dict) -> tuple[dict, int]:
                 "proposal_saved": False, "create": create, "delete": delete}, 0
     if obj.get("confirm_send") != token:
         raise CollabError("consent_mismatch", "token does not match this propose")
-    from .session_watch import append_event
-    proposed: dict[str, str] = {}
-    repairs: list[str] = []
-    res: dict[str, Any] = {"status": "succeeded"}
-    if model_files:
-        doc["turn_state"] = {"op": "task-propose", "status": "running", "since": time.time()}
-        _write_task(doc)
-        try:
-            res, session, raw, _shown, _cwd = _run_model(
-                doc["executable"], packed.prompt, choice, resume=doc.get("session_id"), show=False,
-                timeout_sec=timeout_sec, cwd=doc.get("session_cwd"), keep_cwd=True,
-                project_cwd=doc.get("workdir") == "project", task_id=doc["task_id"], op="task-propose",
-                on_spawn=lambda pid: _note_child(doc["task_id"], pid))
-        except CollabError:
-            doc.pop("turn_state", None)
-            _write_task(doc)
-            raise
-        doc.pop("turn_state", None)
-        from .proposal import ProposalError, parse_proposal
-        try:
-            proposed = parse_proposal(
-                raw, model_files, fmt=fmt, nonce="", repairs=repairs,
-                read_current=lambda rel: _current_bytes(doc["source"], rel))
-        except ProposalError as exc:
-            _replace_session_cwd(doc)
-            bits = _reply_bits(raw)
-            extra = dict(getattr(exc, "extra", {}) or {})
-            extra.update(bits)
-            append_event(doc["task_id"], "proposal_rejected", code=exc.code,
-                         parse_offset=extra.get("parse_offset"), parse_reason=extra.get("parse_reason"),
-                         reply_head=bits["reply_head"], reply_tail=bits["reply_tail"])
-            if exc.code == "proposal_chatter":
-                hint = ("This rejected proposal did not count toward turns_max. "
-                        "The next task-propose starts a fresh Grok session in this same task. "
-                        "The task id is unchanged.")
-            else:
-                hint = ("This rejected proposal did not count toward turns_max. "
-                        "The next task-propose starts a fresh Grok session in this same task.")
-            raise CollabError(exc.code, exc.message, hint=hint,
-                              turns_used=doc["turns_used"], turns_max=doc["turns_max"], **extra) from None
-        doc["turns_used"] += 1
-        doc["rejected_streak"] = 0
-        if isinstance(session, str) and session:
-            doc["session_id"] = session
-        accepted = {"paths": model_files}
-        if repairs:
-            accepted["repairs"] = repairs
-        append_event(doc["task_id"], "proposal_accepted", **accepted)
-    kept_pending: list[str] = []
-    old = doc.get("proposal") if isinstance(doc.get("proposal"), dict) else None
-    if old and save:
-        for path in old.get("files") or []:
-            if path not in model_files and path not in delete and path in (old.get("proposed") or {}):
-                proposed[path] = old["proposed"][path]
-                bases[path] = (old.get("bases") or {}).get(path, "")
-                model_files.append(path)
-                kept_pending.append(path)
-    ptoken = proposal_token(
-        key, model_files, bases, proposed, fmt=fmt) if model_files else "delete-only"
-    saved = None
-    if save or delete:
-        saved = {
-            "format": fmt, "token": ptoken, "files": model_files, "creates": create, "deletes": delete,
-            "base_sha256": [hashlib.sha256(bases.get(path, "").encode()).hexdigest() for path in model_files],
-            "bases": {path: bases.get(path, "") for path in model_files},
-            "proposed": {path: proposed[path] for path in model_files},
-        }
-        if save or delete:
-            doc["proposal"] = saved
-            doc["phase"] = "proposal_ready"
+    state = {
+        "op": "task-propose", "status": "running", "since": time.time(),
+        "save": save, "show": show, "ret": ret, "files": files, "create": create,
+        "delete": delete, "format": fmt, "edit_mode": edit_mode, "instruction": instruction,
+        "bases": bases,
+    }
+    if not model_files:
+        return _complete_propose(doc, "", None, {"status": "succeeded"}, state, model_call=False)
+    doc["turn_state"] = state
     _write_task(doc)
-    body = _public(doc, report=False)
-    body.update(mode="execute", model_call=bool(model_files), op="task-propose", proposal_saved=bool(saved),
-                proposal_token=ptoken, source_writes=False, create=create, delete=delete,
-                result_status=res.get("status"), model_identity=res.get("model_identity"),
-                base_sha256=[hashlib.sha256(bases.get(path, "").encode()).hexdigest() for path in model_files],
-                kept_pending=kept_pending)
-    if kept_pending:
-        body["warning"] = "Previously accepted files were missing from this proposal and were kept."
-    if repairs:
-        body["repairs"] = repairs
-    if res.get("reported_usage_keys"):
-        body["reported_usage_keys"] = res["reported_usage_keys"]
-    if ret and model_files:
-        body["replacement"] = {
-            "schema": "gbbb.file_replacements/v1",
-            "files": [{"path": path, "content": proposed[path]} for path in model_files],
-        }
-    if show and model_files:
-        from .proposal import review
-        body["proposal"] = review(model_files, bases, proposed, key, show=True, fmt=fmt)
-        body["proposal"].pop("stored", None)
-    return body, 0
+    try:
+        res, session, raw, _shown, _cwd = _run_model(
+            doc["executable"], packed.prompt, choice, resume=doc.get("session_id"), show=False,
+            timeout_sec=timeout_sec, cwd=doc.get("session_cwd"), keep_cwd=True,
+            project_cwd=doc.get("workdir") == "project", task_id=doc["task_id"], op="task-propose",
+            on_spawn=lambda pid: _note_child(doc["task_id"], pid))
+    except CollabError:
+        doc.pop("turn_state", None)
+        _write_task(doc)
+        _drop_spool(doc["task_id"])
+        raise
+    return _complete_propose(doc, raw, session, res, state, model_call=True)
 
 
 def task_apply(obj: dict) -> tuple[dict, int]:
@@ -1023,9 +1110,9 @@ def task_apply(obj: dict) -> tuple[dict, int]:
         raise CollabError(exc.code, exc.message) from None
     body["task_id"] = doc["task_id"]
     if _flag(obj, "syntax_check") or "syntax_check" not in obj:
-        body["preview_warnings"] = _preview_warnings(saved)
+        body["preview_warnings"] = _preview_warnings(saved, doc.get("source"))
     else:
-        body["preview_warnings"] = _shrink_warnings(saved)
+        body["preview_warnings"] = _content_warnings(saved, doc.get("source"))
     if body.get("applied") and obj.get("confirm_apply"):
         from .session_watch import append_event
         doc["phase"] = "applied"
@@ -1083,6 +1170,31 @@ def _lost_defs(old: str, new: str) -> list[str]:
     return sorted(before - after)
 
 
+def _html_attrs(text: str, tag: str, attr: str) -> set[str]:
+    import re
+    pattern = re.compile(
+        rf"<{tag}\b[^>]*\b{attr}\s*=\s*([\"'])(.*?)\1", re.I)
+    return set(pattern.findall(text))
+
+
+def _html_ids(text: str) -> set[str]:
+    import re
+    return {value for _q, value in re.findall(r"\bid\s*=\s*([\"'])(.*?)\1", text, re.I) if value}
+
+
+def _lost_html(old: str, new: str) -> list[str]:
+    notes = []
+    for label, tag, attr in (("script src", "script", "src"), ("link href", "link", "href")):
+        gone = sorted({value for _q, value in _html_attrs(old, tag, attr)}
+                      - {value for _q, value in _html_attrs(new, tag, attr)})
+        if gone:
+            notes.append(f"drops {label}: {', '.join(gone[:8])}")
+    gone_ids = sorted(_html_ids(old) - _html_ids(new))
+    if gone_ids:
+        notes.append("drops element ids: " + ", ".join(gone_ids[:8]))
+    return notes
+
+
 def _shrink_warnings(saved: dict) -> list[str]:
     warnings = []
     bases = saved.get("bases") or {}
@@ -1095,7 +1207,139 @@ def _shrink_warnings(saved: dict) -> list[str]:
         missing = _lost_defs(old, new)
         if missing:
             warnings.append(f"{path} drops definitions: {', '.join(missing[:8])}")
+        if os.path.splitext(path)[1].lower() in {".html", ".htm"}:
+            warnings.extend(f"{path} {note}" for note in _lost_html(old, new))
     return warnings
+
+
+def _mentioned(instruction: str) -> set[str]:
+    import re
+    words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", instruction or ""))
+    words.update(re.findall(r"""['\"]([^'\"]{2,})['\"]""", instruction or ""))
+    return words
+
+
+def _scope_warnings(saved: dict) -> list[str]:
+    """Flag renamed identifiers and edits that the instruction does not name."""
+    import difflib
+    import re
+    instruction = saved.get("instruction") or ""
+    if not isinstance(instruction, str):
+        return []
+    named = _mentioned(instruction)
+    warnings = []
+    token = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{5,}\b")
+    bases = saved.get("bases") or {}
+    proposed = saved.get("proposed") or {}
+    for path, new in proposed.items():
+        old = bases.get(path, "")
+        if not isinstance(old, str) or not isinstance(new, str) or old == new:
+            continue
+        gone = set(token.findall(old)) - set(token.findall(new)) - named
+        added = set(token.findall(new)) - set(token.findall(old)) - named
+        renames = []
+        for left in sorted(gone):
+            for right in sorted(added):
+                if abs(len(left) - len(right)) > 2:
+                    continue
+                if difflib.SequenceMatcher(None, left, right).ratio() >= 0.7:
+                    renames.append(f"{left} -> {right}")
+                    break
+            if len(renames) >= 4:
+                break
+        if renames:
+            warnings.append(f"{path} renames identifiers the instruction does not name: {', '.join(renames)}")
+        if not named:
+            continue
+        old_lines = old.splitlines()
+        ranges = []
+        for tag, i1, i2, _j1, _j2 in difflib.SequenceMatcher(a=old_lines, b=new.splitlines()).get_opcodes():
+            if tag == "equal":
+                continue
+            chunk = "\n".join(old_lines[i1:i2] + new.splitlines()[_j1:_j2])
+            if any(word in chunk for word in named):
+                continue
+            ranges.append(f"L{i1 + 1}" if i2 <= i1 + 1 else f"L{i1 + 1}-L{i2}")
+            if len(ranges) >= 4:
+                break
+        if ranges:
+            warnings.append(f"{path} changes lines the instruction does not name: {', '.join(ranges)}")
+    return warnings
+
+
+_PROJECT_EXT = {".py", ".js", ".mjs", ".cjs", ".html", ".htm", ".css", ".md", ".txt", ".json"}
+_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
+
+
+def _reference_warnings(saved: dict, source: str) -> list[str]:
+    """Warn when a dropped definition is still named in another project text file."""
+    import re
+    bases = saved.get("bases") or {}
+    proposed = saved.get("proposed") or {}
+    dropped: list[tuple[str, str]] = []
+    for path, new in proposed.items():
+        old = bases.get(path, "")
+        if not isinstance(old, str) or not isinstance(new, str):
+            continue
+        for name in _lost_defs(old, new):
+            dropped.append((path, name))
+        if os.path.splitext(path)[1].lower() in {".html", ".htm"}:
+            for name in sorted(_html_ids(old) - _html_ids(new)):
+                dropped.append((path, name))
+    if not dropped or not isinstance(source, str):
+        return []
+    texts: list[tuple[str, str]] = []
+    count = 0
+    for root, dirs, files in os.walk(source):
+        dirs[:] = [name for name in dirs if name not in _SKIP_DIRS and not os.path.islink(os.path.join(root, name))]
+        for name in files:
+            if count >= 80:
+                break
+            if os.path.splitext(name)[1].lower() not in _PROJECT_EXT:
+                continue
+            full = os.path.join(root, name)
+            if os.path.islink(full):
+                continue
+            try:
+                if os.path.getsize(full) > 65536:
+                    continue
+                texts.append((os.path.relpath(full, source), open(full, encoding="utf-8", errors="replace").read()))
+            except OSError:
+                continue
+            count += 1
+    warnings = []
+    for path, name in dropped[:8]:
+        if len(name) < 2:
+            continue
+        pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])")
+        hits = [rel for rel, text in texts if rel != path and pattern.search(text)]
+        if hits:
+            warnings.append(f"{path} drops {name}, still referenced in {', '.join(hits[:3])}")
+    return warnings
+
+
+def _content_warnings(saved: dict, source: str | None = None) -> list[str]:
+    warnings = _shrink_warnings(saved)
+    warnings.extend(_scope_warnings(saved))
+    if source:
+        warnings.extend(_reference_warnings(saved, source))
+    return warnings
+
+
+def _syntax_location(err: str) -> tuple[int | None, int | None]:
+    import re
+    line = col = None
+    match = re.search(r":(\d+):(\d+)", err)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    match = re.search(r"line (\d+)", err)
+    if match:
+        line = int(match.group(1))
+    for row in err.splitlines():
+        if "^" in row and set(row.strip()) <= {"^"}:
+            col = row.index("^") + 1
+            break
+    return line, col
 
 
 def _syntax_warning(path: str, text: str) -> str | None:
@@ -1132,12 +1376,18 @@ def _syntax_warning(path: str, text: str) -> str | None:
                 pass
     if proc.returncode == 0:
         return None
-    tail, _cut = sanitize_display_text((proc.stderr or proc.stdout or "")[-180:])
-    return f"{path} failed {os.path.basename(cmd[0])} check: {tail}"
+    err = (proc.stderr or proc.stdout or "").replace(name or "", path)
+    line, col = _syntax_location(err)
+    where = path
+    if line:
+        where += f":{line}"
+        if col:
+            where += f":{col}"
+    return f"{where}: syntax error"
 
 
-def _preview_warnings(saved: dict) -> list[str]:
-    warnings = _shrink_warnings(saved)
+def _preview_warnings(saved: dict, source: str | None = None) -> list[str]:
+    warnings = _content_warnings(saved, source)
     proposed = saved.get("proposed") or {}
     for path, text in proposed.items():
         note = _syntax_warning(path, text)
@@ -1377,7 +1627,7 @@ def task_repin(obj: dict) -> tuple[dict, int]:
 
 def task_recover(obj: dict) -> tuple[dict, int]:
     """Finish a turn whose caller died after Grok wrote a result. No new model call."""
-    from .runner.grok_result import parse_grok_json_result, result_text_meta
+    from .runner.grok_result import parse_grok_json_result
     from .session_watch import spool_path
     doc = _read_task(obj.get("task_id"))
     state = doc.get("turn_state")
@@ -1410,21 +1660,35 @@ def task_recover(obj: dict) -> tuple[dict, int]:
                 "source_writes": False}, 0
     if obj.get("confirm_send") != token:
         raise CollabError("consent_mismatch", "token does not match this recover")
+    captured = _spool_capture(doc, raw)
+    if captured is None:
+        raise CollabError("result_not_ready", "Grok has not finished a parseable result")
+    summary, text, res = captured
+    if res.get("error_code"):
+        doc.pop("turn_state", None)
+        _write_task(doc)
+        _drop_spool(doc["task_id"])
+        _fail_result(res)
+    op = state.get("op")
+    if op == "task-propose":
+        body, code = _complete_propose(doc, text, summary.session_id, res, state, model_call=False)
+        body["op"] = "task-recover"
+        body["recovered"] = True
+        return body, code
+    if op == "task-continue":
+        body, code = _complete_continue(
+            doc, text, summary.session_id, res, show=bool(state.get("show")), model_call=False)
+        body["op"] = "task-recover"
+        body["recovered"] = True
+        return body, code
+    doc.pop("turn_state", None)
     if summary.session_id:
         doc["session_id"] = summary.session_id
     doc["turns_used"] = int(doc.get("turns_used") or 0) + 1
-    doc.pop("turn_state", None)
-    meta = result_text_meta(raw)
-    text = meta.get("text") or ""
     shown, _cut = sanitize_display_text(text)
     doc["report"] = shown[:REPORT_MAX]
     _write_task(doc)
-    for extra in (path, Path(str(path) + ".err")):
-        try:
-            if extra.is_file() and not extra.is_symlink():
-                os.unlink(extra)
-        except OSError:
-            pass
+    _drop_spool(doc["task_id"])
     body = _public(doc, report=True)
     body.update(mode="execute", model_call=False, op="task-recover", recovered=True, source_writes=False)
     return body, 0
@@ -1510,7 +1774,7 @@ def run_selftest() -> dict[str, Any]:
         joined = "\n".join(warnings)
         mark("preview_shrink", code == 0 and "shrinks" in joined)
         mark("preview_dropped_def", code == 0 and "keep" in joined)
-        mark("preview_syntax", code == 0 and "check:" in joined)
+        mark("preview_syntax", code == 0 and "app.py:" in joined and "syntax error" in joined)
         os.unlink(link)
         os.symlink(bins[1], link)
         moved = False

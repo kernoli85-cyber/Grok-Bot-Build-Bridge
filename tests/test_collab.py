@@ -146,6 +146,8 @@ def test_task_round_trip_and_setup(monkeypatch, tmp_path, capsys):
                 save_proposal=True, return_replacement=True, show_proposal=True)
     code, prop = _run(sent, capsys)
     assert code == 0 and prop["proposal_saved"] is True and prop["source_writes"] is False
+    from grok_bot_build_bridge.session_watch import spool_path
+    assert not spool_path(task["task_id"]).exists()
     assert {path.name: path.read_bytes() for path in src.iterdir()} == before
     apply = {"schema": "gbbb.invoke/v1", "op": "task-apply", "task_id": task["task_id"]}
     (src / "extra.py").write_text("changed\n")
@@ -805,6 +807,10 @@ def test_killed_parent_spool_can_be_recovered(monkeypatch, tmp_path, capsys):
     bindir = tmp_path / "bin"
     bindir.mkdir(mode=0o755)
     dummy = bindir / "grok"
+    proposal = json.dumps({
+        "schema": "gbbb.file_replacements/v1",
+        "files": [{"path": "calc.py", "content": "def add(a, b):\n    return a + b\n"}],
+    })
     dummy.write_text(
         "#!" + sys.executable + "\n"
         "import json, sys, time\n"
@@ -814,7 +820,7 @@ def test_killed_parent_spool_can_be_recovered(monkeypatch, tmp_path, capsys):
         "        'modelUsage': {'provider-model-id': {}}}\n"
         "if 'You propose' in prompt:\n"
         "    time.sleep(3)\n"
-        "    base['text'] = 'recovered reply'\n"
+        "    base['text'] = " + json.dumps(proposal) + "\n"
         "    base['sessionId'] = 'sess-recover-1'\n"
         "else:\n"
         "    base['text'] = 'Turn 1. No files edited.'\n"
@@ -857,6 +863,9 @@ def test_killed_parent_spool_can_be_recovered(monkeypatch, tmp_path, capsys):
                     break
             time.sleep(0.05)
         assert pid, "child pid was not recorded"
+        code, running = _run({"schema": "gbbb.invoke/v1", "op": "task-status",
+                              "task_id": task["task_id"]}, capsys)
+        assert running["turn_state"]["pid"] == pid and running["turn_state"].get("pid_start")
         assert not spool.is_file() or b"end_turn" not in spool.read_bytes()
         os.kill(child.pid, signal.SIGKILL)
         child.wait(timeout=5)
@@ -875,13 +884,131 @@ def test_killed_parent_spool_can_be_recovered(monkeypatch, tmp_path, capsys):
         code, recovered = _run(dict(
             schema="gbbb.invoke/v1", op="task-recover", task_id=task["task_id"],
             execute=True, confirm_send=rdry["consent_token"]), capsys)
-        assert code == 0 and recovered.get("recovered") is True, recovered
+        assert code == 0 and recovered.get("recovered") is True and recovered.get("proposal_saved") is True, recovered
         assert recovered["grok_session_id"] == "sess-recover-1"
-        assert "turn_state" not in recovered
+        assert "turn_state" not in recovered and not spool.exists()
+        apply = {"schema": "gbbb.invoke/v1", "op": "task-apply", "task_id": task["task_id"]}
+        code, preview = _run(apply, capsys)
+        assert code == 0 and preview["source_writes"] is False and preview.get("apply_token"), preview
+        code, applied = _run(dict(apply, confirm_apply=preview["apply_token"]), capsys)
+        assert code == 0 and applied["applied"] is True, applied
+        assert (src / "calc.py").read_text().endswith("return a + b\n")
     finally:
         if child.poll() is None:
             child.kill()
             child.wait(timeout=5)
+
+
+def test_partial_proposal_is_pending_and_spool_is_removed(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    bindir = tmp_path / "bin"
+    bindir.mkdir(mode=0o755)
+    only = json.dumps({
+        "schema": "gbbb.file_replacements/v1",
+        "files": [{"path": "calc.py", "content": "def add(a, b):\n    return a + b\n"}],
+    })
+    dummy = bindir / "grok"
+    dummy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys\n"
+        "prompt = sys.argv[sys.argv.index('--single') + 1]\n"
+        "base = {'stopReason': 'end_turn', 'sessionId': 'sess-demo-1', 'num_turns': 1,\n"
+        "        'usage': {'input_tokens': 1, 'output_tokens': 1},\n"
+        "        'modelUsage': {'provider-model-id': {}}}\n"
+        "base['text'] = " + json.dumps(only) + " if 'You propose' in prompt else 'Turn 1.'\n"
+        "print(json.dumps(base))\n")
+    dummy.chmod(0o755)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py", "extra.py"], "goal": "Change both.", "turns_max": 2,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    assert code == 0, task
+    propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+               "instruction": "Change both files."}
+    code, pdry = _run(propose, capsys)
+    code, done = _run(dict(propose, execute=True, allow_model_call=True, save_proposal=True,
+                           confirm_send=pdry["consent_token"]), capsys)
+    assert code == 0, done
+    assert done["missing_files"] == ["extra.py"]
+    assert "at most 2 files" in done["hint"]
+    from grok_bot_build_bridge.session_watch import spool_path
+    assert not spool_path(task["task_id"]).exists()
+
+
+def test_hunk_edit_builds_a_full_file(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    bindir = tmp_path / "bin"
+    bindir.mkdir(mode=0o755)
+    edits = json.dumps({
+        "schema": "gbbb.file_edits/v1",
+        "files": [{"path": "calc.py", "edits": [{"search": "return a - b", "replace": "return a + b"}]}],
+    })
+    dummy = bindir / "grok"
+    dummy.write_text(
+        "#!" + sys.executable + "\n"
+        "import json, sys\n"
+        "prompt = sys.argv[sys.argv.index('--single') + 1]\n"
+        "base = {'stopReason': 'end_turn', 'sessionId': 'sess-demo-1', 'num_turns': 1,\n"
+        "        'usage': {'input_tokens': 1, 'output_tokens': 1},\n"
+        "        'modelUsage': {'provider-model-id': {}}}\n"
+        "if 'You propose small edits' in prompt:\n"
+        "    assert 'search must occur exactly once' in prompt\n"
+        "    base['text'] = " + json.dumps(edits) + "\n"
+        "else:\n"
+        "    base['text'] = 'Turn 1.'\n"
+        "print(json.dumps(base))\n")
+    dummy.chmod(0o755)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Fix add.", "turns_max": 2,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    propose = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+               "instruction": "Change the return.", "edit_mode": "hunk"}
+    code, pdry = _run(propose, capsys)
+    code, done = _run(dict(propose, execute=True, allow_model_call=True, save_proposal=True,
+                           confirm_send=pdry["consent_token"]), capsys)
+    assert code == 0 and done["edit_mode"] == "hunk", done
+    apply = {"schema": "gbbb.invoke/v1", "op": "task-apply", "task_id": task["task_id"]}
+    code, preview = _run(apply, capsys)
+    code, applied = _run(dict(apply, confirm_apply=preview["apply_token"]), capsys)
+    assert applied["applied"] is True
+    assert (src / "calc.py").read_text().endswith("return a + b\n")
+
+
+def test_preview_warns_for_html_renames_and_outside_references(tmp_path):
+    from grok_bot_build_bridge.collab import _preview_warnings, _syntax_warning
+    src = tmp_path / "proj"
+    src.mkdir()
+    os.chmod(src, 0o755)
+    (src / "use.py").write_text("print(keep())\n")
+    os.chmod(src / "use.py", 0o644)
+    page = (
+        '<script src="a.js"></script>\n<script src="b.js"></script>\n'
+        '<link href="site.css">\n<div id="map"></div>\n' + ("<!-- pad -->\n" * 30)
+    )
+    shrunk = '<script src="a.js"></script>\n<div></div>\n'
+    code = "BULLDOZE = 1\npattern = /old/\ndef keep():\n    return 1\n"
+    edited = "BULDLODE = 1\npattern = /new/\nx = 1\n"
+    saved = {
+        "instruction": "Change the title",
+        "bases": {"page.html": page, "app.py": code},
+        "proposed": {"page.html": shrunk, "app.py": edited},
+    }
+    notes = "\n".join(_preview_warnings(saved, str(src)))
+    assert "drops script src: b.js" in notes
+    assert "drops link href: site.css" in notes
+    assert "drops element ids: map" in notes
+    assert "BULLDOZE -> BULDLODE" in notes
+    assert "drops keep, still referenced in use.py" in notes
+    syntax = _syntax_warning("app.py", "def (\n")
+    assert syntax.startswith("app.py:") and "syntax error" in syntax
+    assert syntax.split(":")[1].isdigit()
 
 
 def test_version_flag():

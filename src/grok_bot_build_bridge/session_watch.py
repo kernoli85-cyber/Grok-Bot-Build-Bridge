@@ -59,6 +59,18 @@ def append_event(task_id: str, kind: str, **fields: Any) -> None:
     _trim(path)
 
 
+def delete_spool(task_id: str) -> None:
+    """Remove a finished turn's spool. An interrupted turn keeps the file."""
+    path = spool_path(task_id)
+    for extra in (path, Path(str(path) + ".err")):
+        if extra.is_symlink():
+            continue
+        try:
+            os.unlink(extra)
+        except OSError:
+            continue
+
+
 def delete_log(task_id: str) -> None:
     path = task_log_path(task_id)
     if path.is_symlink():

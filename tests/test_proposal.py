@@ -73,6 +73,43 @@ def test_repairs_one_closer_spaced_key_and_identical_extra():
     assert mid.value.code == "proposal_malformed"
 
 
+def test_hunk_search_must_match_once_and_partial_is_optional():
+    from grok_bot_build_bridge.proposal import parse_edits
+    base = "alpha\nreturn a - b\n"
+    edits = json.dumps({
+        "schema": "gbbb.file_edits/v1",
+        "files": [{"path": "notes/a.txt", "edits": [{"search": "return a - b", "replace": "return a + b"}]}],
+    })
+    found = parse_edits(edits, ["notes/a.txt"], {"notes/a.txt": base})
+    assert found["notes/a.txt"] == "alpha\nreturn a + b\n"
+    twice = json.dumps({
+        "schema": "gbbb.file_edits/v1",
+        "files": [{"path": "notes/a.txt", "edits": [{"search": "a", "replace": "b"}]}],
+    })
+    with pytest.raises(ProposalError) as ambiguous:
+        parse_edits(twice, ["notes/a.txt"], {"notes/a.txt": base})
+    assert ambiguous.value.code == "edit_ambiguous"
+    missing = json.dumps({
+        "schema": "gbbb.file_edits/v1",
+        "files": [{"path": "notes/a.txt", "edits": [{"search": "nope", "replace": "x"}]}],
+    })
+    with pytest.raises(ProposalError) as absent:
+        parse_edits(missing, ["notes/a.txt"], {"notes/a.txt": base})
+    assert absent.value.code == "edit_not_found"
+    ranged = json.dumps({
+        "schema": "gbbb.file_edits/v1",
+        "files": [{"path": "notes/a.txt", "edits": [{"start_line": 2, "end_line": 2, "replace": "return a + b\n"}]}],
+    })
+    assert "return a + b" in parse_edits(ranged, ["notes/a.txt"], {"notes/a.txt": base})["notes/a.txt"]
+    one = _obj([{"path": "notes/a.txt", "content": "next\n"}])
+    # strict callers still reject a missing path
+    with pytest.raises(ProposalError):
+        parse_replacements(one, ["notes/a.txt", "other.txt"])
+    skipped: list[str] = []
+    found = parse_replacements(one, ["notes/a.txt", "other.txt"], missing=skipped)
+    assert found == {"notes/a.txt": "next\n"} and skipped == ["other.txt"]
+
+
 def test_identical_content_parses():
     found = parse_replacements(_obj([{"path": "notes/a.txt", "content": "same\n"}]), SEL)
     assert found == {"notes/a.txt": "same\n"}

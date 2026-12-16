@@ -48,7 +48,7 @@ _TASK_RECOVER = frozenset({"schema", "op", "task_id", "execute", "confirm_send"}
 _TASK_CONTINUE = _COMMON | {"task_id", "follow_up", "show_report", "timeout_sec"}
 _TASK_PROPOSE = (_COMMON - {"show_answer"}) | {
     "task_id", "instruction", "files", "show_proposal", "return_replacement", "save_proposal",
-    "replacement_format", "timeout_sec", "create", "delete",
+    "replacement_format", "timeout_sec", "create", "delete", "edit_mode",
 }
 _TASK_APPLY = frozenset({"schema", "op", "task_id", "show_diff", "confirm_apply", "syntax_check"})
 _TASK_CHECK = frozenset({"schema", "op", "task_id", "check", "python", "execute", "confirm_send"})
