@@ -436,8 +436,13 @@ def _files(value: Any) -> list[str]:
 
 def _text(value: Any, label: str) -> str:
     from .context_pack import MAX_QUESTION_BYTES, _BAD
-    if not isinstance(value, str) or not value.strip() or len(value.encode()) > MAX_QUESTION_BYTES or _BAD.search(value):
+    if not isinstance(value, str) or not value.strip() or _BAD.search(value):
         raise CollabError("field_invalid", f"{label} must be short plain text")
+    size = len(value.encode())
+    if size > MAX_QUESTION_BYTES:
+        raise CollabError(
+            "field_invalid",
+            f"{label} must be 1..{MAX_QUESTION_BYTES} bytes, got {size}")
     return value.strip()
 
 
@@ -1109,12 +1114,31 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     return _complete_propose(doc, raw, session, res, state, model_call=True)
 
 
+def _syntax_findings(saved: dict) -> list[str]:
+    findings = []
+    for path, text in (saved.get("proposed") or {}).items():
+        if not isinstance(path, str) or not isinstance(text, str):
+            continue
+        note = _syntax_warning(path, text)
+        if note:
+            findings.append(note)
+    return findings
+
+
 def task_apply(obj: dict) -> tuple[dict, int]:
     from .apply_file import ApplyError, run_apply_set
     doc = _read_task(obj.get("task_id"))
     saved = doc.get("proposal")
     if not isinstance(saved, dict):
         raise CollabError("proposal_missing", "save the proposal before apply")
+    check_syntax = "syntax_check" not in obj or _flag(obj, "syntax_check")
+    syntax_errors = _syntax_findings(saved) if check_syntax else []
+    if syntax_errors and obj.get("confirm_apply") and not _flag(obj, "allow_syntax_errors"):
+        raise CollabError(
+            "syntax_error",
+            "a proposed file has a syntax error",
+            hint="Pass allow_syntax_errors true to write it anyway.",
+            syntax_errors=syntax_errors)
     key, _created = load_or_create_consent_key(str(user_config_root() / "consent.key"))
     try:
         replacements = {path: saved["proposed"][path] for path in saved["files"]}
@@ -1127,10 +1151,9 @@ def task_apply(obj: dict) -> tuple[dict, int]:
     except ApplyError as exc:
         raise CollabError(exc.code, exc.message) from None
     body["task_id"] = doc["task_id"]
-    if _flag(obj, "syntax_check") or "syntax_check" not in obj:
-        body["preview_warnings"] = _preview_warnings(saved, doc.get("source"))
-    else:
-        body["preview_warnings"] = _content_warnings(saved, doc.get("source"))
+    body["preview_warnings"] = _content_warnings(saved, doc.get("source"))
+    if syntax_errors:
+        body["syntax_errors"] = syntax_errors
     if body.get("applied") and obj.get("confirm_apply"):
         from .session_watch import append_event
         selected = list(doc.get("files") or [])
@@ -1857,7 +1880,16 @@ def run_selftest() -> dict[str, Any]:
         joined = "\n".join(warnings)
         mark("preview_shrink", code == 0 and "shrinks" in joined)
         mark("preview_dropped_def", code == 0 and "keep" in joined)
-        mark("preview_syntax", code == 0 and "app.py:" in joined and "syntax error" in joined)
+        syntax_errors = body.get("syntax_errors") or []
+        mark("preview_syntax", code == 0 and any("app.py:" in item and "syntax error" in item for item in syntax_errors)
+             and not any("syntax error" in item for item in warnings))
+        blocked = False
+        try:
+            task_apply({"schema": "gbbb.invoke/v1", "op": "task-apply", "task_id": task_id,
+                        "confirm_apply": body.get("apply_token")})
+        except CollabError as exc:
+            blocked = exc.code == "syntax_error" and open(app, encoding="utf-8").read() == base
+        mark("syntax_blocks_apply", blocked)
         from .proposal import parse_edits
         indented = "    return 1\n"
         hunk_text = json.dumps({
@@ -1874,6 +1906,22 @@ def run_selftest() -> dict[str, Any]:
         }), ["app.py"], {"app.py": "def keep():\n    anchor()\n"})
         mark("hunk_indent_around_anchor", inserted["app.py"].splitlines()[1:] == [
             "    before()", "    anchor()", "    after()"])
+        from .proposal import ProposalError
+        slipped = "const name = 'ok';"
+        nearest = 'const name = "ok";'
+        try:
+            parse_edits(json.dumps({
+                "schema": "gbbb.file_edits/v1",
+                "files": [{"path": "app.js", "edits": [{"search": slipped, "replace": "x"}]}],
+            }), ["app.js"], {"app.js": nearest + "\n"})
+            column_ok = False
+        except ProposalError as exc:
+            column_ok = (
+                exc.code == "edit_not_found"
+                and exc.extra.get("search_excerpt") == slipped
+                and exc.extra.get("nearest_excerpt") == nearest
+                and exc.extra.get("diff_column") == 14)
+        mark("edit_not_found_column", column_ok)
         page = '<script src="a.js"></script>\n<script src="b.js"></script>\n<div id="map"></div>\n'
         sim = os.path.join(source, "sim.js")
         with open(sim, "w", encoding="utf-8") as handle:

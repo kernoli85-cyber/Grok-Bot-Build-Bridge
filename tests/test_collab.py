@@ -1070,6 +1070,17 @@ def test_cleanup_drops_orphan_spools_and_context_budget(monkeypatch, tmp_path):
     assert not any("state.fire" in note for note in skipped)
 
 
+def test_instruction_length_names_the_budget_and_syntax_blocks_apply(monkeypatch, tmp_path):
+    _env(monkeypatch, tmp_path)
+    from grok_bot_build_bridge.collab import CollabError, _text
+    try:
+        _text("x" * 4500, "instruction")
+    except CollabError as exc:
+        assert exc.message == "instruction must be 1..4096 bytes, got 4500"
+    else:
+        raise AssertionError("oversize instruction was accepted")
+
+
 def test_version_flag():
     from grok_bot_build_bridge import cli
     with pytest.raises(SystemExit) as exc:

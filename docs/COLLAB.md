@@ -1,4 +1,4 @@
-# Task collaboration (0.46.0)
+# Task collaboration (0.47.0)
 
 `invoke` can carry a short coding task across more than one call. Each call is one JSON object on stdin and one JSON object on stdout. A long task is `task-open`, then `task-status` / `task-continue` / `task-propose` / `task-apply` / `task-check`. Nothing here opens a port or edits Grok's configuration. Install and the setup report are in `docs/SETUP.md`.
 
@@ -73,7 +73,7 @@ The watch log is mode 0600 under the user state directory. It records turn start
 
 Execute repeats that object with `execute` and `confirm_send`. Adopt does not call the model. The next `task-continue` or `task-propose` passes `--resume` in the same project directory.
 
-The consent token binds `timeout_sec`. Changing it between dry-run and execute is `consent_mismatch`. The user instruction limit is 4096 bytes. Bridge notes, including the new-file sentence and a re-injected goal, are not counted against that limit. Three rejected proposals in a row are `reject_cap` and do not call the model again. A rejection includes `parse_offset`, `parse_reason`, `reply_head`, and `reply_tail`. `task-continue` with no session says to `task-propose` or `task-open`. `task-list` returns up to 32 tasks, including a kept project session.
+The consent token binds `timeout_sec`. Changing it between dry-run and execute is `consent_mismatch`. The user instruction limit is 4096 bytes. An instruction past that limit is `field_invalid` and names the limit and the byte count, for example `instruction must be 1..4096 bytes, got 4500`. Bridge notes, including the new-file sentence and a re-injected goal, are not counted against that limit. Three rejected proposals in a row are `reject_cap` and do not call the model again. A rejection includes `parse_offset`, `parse_reason`, `reply_head`, and `reply_tail`. `task-continue` with no session says to `task-propose` or `task-open`. `task-list` returns up to 32 tasks, including a kept project session.
 
 `watch --follow` prints the same readable lines as a one-shot `watch`, plus a heartbeat while a model call is running. Human CLI turns are not copied into the log: the bridge does not read `~/.grok`. Do not attach `codedb.snapshot`; that name is refused. Optional `context_files` on `task-open` are read-only. A `task-propose` that omits `files` does not include them. After a rejection the next propose re-injects the task goal.
 
@@ -91,7 +91,9 @@ Preview also treats a removed `<script src>`, `<link href>`, or element `id` as 
 
 Dropped names include `X.y = function`, `X.y = (…) =>`, `var`/`let`/`const` bindings, `obj.method =`, and a Python assignment at the start of a line. A file created by `create` is added to the task selection after a confirmed apply, so a later proposal can edit it. An empty `files` list with the right schema and a `note` is `model_declined` and includes that note.
 
-In hunk mode, a search that starts at column 0 keeps that line's indentation on the replacement. When only spaces or tabs sit before the match, that same prefix is applied to every line of the replacement, including an anchor line the model inserts before or after. Whitespace-only changes to lines the hunks did not touch are a preview warning. `edit_not_found` and `edit_ambiguous` name the file, the edit index, the match count, and the nearest line with its leading whitespace. If the indent differs, the message says `search has N leading spaces, nearest line has M`. A dropped definition that the instruction names, such as rewriting `state.fire`, is not warned. `cleanup` removes a spool when the task is closed or its recorded process is not alive.
+In hunk mode, a search that starts at column 0 keeps that line's indentation on the replacement. When only spaces or tabs sit before the match, that same prefix is applied to every line of the replacement, including an anchor line the model inserts before or after. Whitespace-only changes to lines the hunks did not touch are a preview warning. `edit_not_found` and `edit_ambiguous` name the file, the edit index, the match count, and the nearest line with its leading whitespace. If the indent differs, the message says `search has N leading spaces, nearest line has M`. When the indents match, `edit_not_found` also includes `search_excerpt`, `nearest_excerpt`, and `diff_column`, the 1-based column of the first character that differs. A dropped definition that the instruction names, such as rewriting `state.fire`, is not warned. `cleanup` removes a spool when the task is closed or its recorded process is not alive.
+
+Syntax findings are `syntax_errors`, separate from `preview_warnings`. `task-apply` will not write a file with a syntax error unless the envelope sets `allow_syntax_errors` to true. `syntax_check: false` skips that check.
 
 `context_too_large` includes `needed_bytes`, `budget_bytes`, and a hint to split the selection or use hunk mode with fewer context files. The prompt budget is 16 KiB. `cleanup`, and `setup`, delete spool files that are not an in-progress turn. `grok-bot-build-bridge selftest` also checks hunk indentation, HTML drops, and a cross-file reference.
 

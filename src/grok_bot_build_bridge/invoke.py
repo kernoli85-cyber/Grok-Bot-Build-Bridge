@@ -51,7 +51,9 @@ _TASK_PROPOSE = (_COMMON - {"show_answer"}) | {
     "task_id", "instruction", "files", "show_proposal", "return_replacement", "save_proposal",
     "replacement_format", "timeout_sec", "create", "delete", "edit_mode",
 }
-_TASK_APPLY = frozenset({"schema", "op", "task_id", "show_diff", "confirm_apply", "syntax_check"})
+_TASK_APPLY = frozenset({
+    "schema", "op", "task_id", "show_diff", "confirm_apply", "syntax_check", "allow_syntax_errors",
+})
 _TASK_CHECK = frozenset({"schema", "op", "task_id", "check", "python", "execute", "confirm_send"})
 _TASK_CLOSE = frozenset({"schema", "op", "task_id", "keep_session"})
 _FORMATS = ("json-v1", "literal-v1", "native-schema-v1")

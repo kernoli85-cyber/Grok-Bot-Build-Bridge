@@ -709,6 +709,17 @@ def _nearest_line(text: str, search: str) -> str:
     return best if ratio >= 0.45 else ""
 
 
+def _first_diff_column(left: str, right: str) -> int | None:
+    """1-based column of the first character that differs. None when the lines match."""
+    limit = min(len(left), len(right))
+    for index in range(limit):
+        if left[index] != right[index]:
+            return index + 1
+    if len(left) != len(right):
+        return limit + 1
+    return None
+
+
 def _edit_error(code: str, path: str, index: int, count: int, text: str, search: str) -> None:
     query = search if isinstance(search, str) else ""
     nearest = _nearest_line(text, query)
@@ -724,6 +735,15 @@ def _edit_error(code: str, path: str, index: int, count: int, text: str, search:
         if search_indent != nearest_indent:
             message += (f"; search has {search_indent} leading spaces, "
                         f"nearest line has {nearest_indent}")
+        elif code == "edit_not_found":
+            search_line = query.splitlines()[0][:120] if query.splitlines() else ""
+            nearest_line = nearest[:120]
+            column = _first_diff_column(search_line, nearest_line)
+            extra["search_excerpt"] = search_line
+            extra["nearest_excerpt"] = nearest_line
+            if column is not None:
+                extra["diff_column"] = column
+                message += f"; first difference at column {column}"
     raise ProposalError(code, message, **extra)
 
 
