@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import sys
 import re
 from dataclasses import dataclass
@@ -461,11 +462,27 @@ def build_wsl_grok_smoke_plan(
 # Therefore the prompt is passed as the argv value of `--single`. It IS visible in
 # process listings (Windows wsl.exe command line, Linux /proc/<pid>/cmdline) while
 # the call runs. Preview redaction only hides it from bridge output, not the OS.
-ASK_MAX_PROMPT_BYTES = 8 * 1024          # far below the 32767-char Windows cmdline limit
+ASK_MAX_PROMPT_BYTES = 16 * 1024         # still under the 32767-char Windows cmdline limit
 ASK_MAX_TURNS_LIMIT = 10
 ASK_MAX_TIMEOUT_SEC = 600.0
 ASK_LOCAL_MAX_TIMEOUT_SEC = 1800.0  # only for owner-registered custom_local aliases
 _ASK_CWD = re.compile(r"^/tmp/gbbb-ask-[A-Za-z0-9]{8,32}$")
+
+
+def _project_cwd_ok(path: str) -> bool:
+    """Absolute directory owned by this user, not a symlink, not world-writable."""
+    if not isinstance(path, str) or not path.startswith("/") or "\x00" in path:
+        return False
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts[1:]):
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return False
+    return not (stat.S_IMODE(st.st_mode) & 0o002)
 _PROMPT_BAD = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
 
@@ -522,6 +539,9 @@ def build_wsl_grok_ask_plan(
     max_turns: int = 1,
     timeout_sec: float = 180.0,
     model: "ModelChoice | None" = None,
+    native_structured: tuple[str, str] | None = None,
+    resume_session: str | None = None,
+    project_cwd: bool = False,
 ) -> ApprovedExecutionPlan:
     """Text-only single prompt via wsl.exe with the smoke's isolation flags/deny rules.
 
@@ -529,8 +549,12 @@ def build_wsl_grok_ask_plan(
     cwd /tmp/gbbb-ask-<random>. Generic answers: no fixed expected text.
     """
     c = (cwd or "").strip()
-    if not _ASK_CWD.match(c):
-        raise PlanError("ask_cwd_invalid", "ask cwd must be a fresh /tmp/gbbb-ask-<random> dir")
+    from ..state.paths import is_task_cwd
+    if project_cwd:
+        if not _project_cwd_ok(c):
+            raise PlanError("ask_cwd_invalid", "project cwd must be an absolute directory owned by this user")
+    elif not (_ASK_CWD.match(c) or is_task_cwd(c)):
+        raise PlanError("ask_cwd_invalid", "ask cwd must be a fresh /tmp/gbbb-ask-<random> dir or this user's task directory")
     if isinstance(max_turns, bool) or not isinstance(max_turns, int) or not 1 <= max_turns <= ASK_MAX_TURNS_LIMIT:
         raise PlanError("max_turns_invalid", f"max_turns must be an int 1..{ASK_MAX_TURNS_LIMIT}")
     t = float(timeout_sec)
@@ -559,8 +583,23 @@ def build_wsl_grok_ask_plan(
             "--exec", ASK_GUEST_TIMEOUT, "-k", str(ASK_GUEST_KILL_GRACE), guest,
             "/usr/bin/env", *GROK_SMOKE_ENV, *ASK_EXTRA_ENV, smoke.executable)
     tail = ("--cwd", c, *model_flags, *flags, *deny)
-    _reject_forbidden(head + tail)  # prompt is a value, not a flag; checked separately
-    argv = (*head, "--single", p, *tail)
+    native_argv: tuple[str, ...] = ()
+    if native_structured is not None:
+        system, schema = native_structured
+        for label, value in (("system", system), ("schema", schema)):
+            if not isinstance(value, str) or not value or any(ord(ch) < 32 for ch in value):
+                raise PlanError("native_structured_invalid", f"{label} text is empty or has control characters")
+            if any(ch in value for ch in ("|", ";", "&", ">", "<", "`")):
+                raise PlanError("native_structured_invalid", f"{label} text has shell metacharacters")
+        native_argv = ("--verbatim", "--system-prompt-override", system, "--json-schema", schema)
+    resume_argv: tuple[str, ...] = ()
+    if resume_session is not None:
+        from .grok_result import _SESSION_RE
+        if not isinstance(resume_session, str) or not _SESSION_RE.fullmatch(resume_session):
+            raise PlanError("resume_invalid", "resume session id is not an allowed token")
+        resume_argv = ("--resume", resume_session)
+    _reject_forbidden(head + tail + native_argv + resume_argv)  # prompt and schema values are checked separately
+    argv = (*head, *native_argv, *resume_argv, "--single", p, *tail)
     return ApprovedExecutionPlan(
         task_id=smoke.task_id, backend="wsl", cwd=c, executable=smoke.executable, argv=argv,
         timeout_sec=t + ASK_GUEST_KILL_GRACE + ASK_HOST_DEADLINE_MARGIN, max_turns=max_turns, permission_mode="dontAsk",
