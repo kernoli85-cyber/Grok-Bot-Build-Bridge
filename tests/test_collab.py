@@ -1016,19 +1016,58 @@ def test_preview_warns_for_html_renames_and_outside_references(tmp_path):
 
 
 def test_cleanup_drops_orphan_spools_and_context_budget(monkeypatch, tmp_path):
+    import subprocess
+    import time
     _env(monkeypatch, tmp_path)
-    from grok_bot_build_bridge.collab import _context_fields, cleanup_orphan_spools
+    from grok_bot_build_bridge.collab import (
+        _context_fields, _proc_start, _shrink_warnings, _write_task, cleanup_orphan_spools,
+    )
     from grok_bot_build_bridge.context_pack import ContextError
     from grok_bot_build_bridge.session_watch import spool_path
     path = spool_path("0123456789abcdef")
     path.parent.mkdir(parents=True, mode=0o700)
     path.write_text("leftover\n")
     os.chmod(path, 0o600)
-    report = cleanup_orphan_spools()
-    assert report["removed"] == 1 and not path.exists()
+    dead = "abcdef0123456789"
+    _write_task({
+        "schema": "gbbb.task/v1", "task_id": dead, "files": ["a.py"], "phase": "open",
+        "turns_used": 1, "turns_max": 4, "created_at": time.time(),
+        "turn_state": {"op": "task-propose", "status": "running", "pid": 2 ** 22,
+                       "pid_start": "1", "since": 1},
+    })
+    dead_out = spool_path(dead)
+    dead_out.write_text("old\n")
+    dead_err = dead_out.with_name(dead + ".out.err")
+    dead_err.write_text("err\n")
+    sleeper = subprocess.Popen(["/bin/sleep", "30"])
+    live = "fedcba9876543210"
+    try:
+        _write_task({
+            "schema": "gbbb.task/v1", "task_id": live, "files": ["a.py"], "phase": "open",
+            "turns_used": 1, "turns_max": 4, "created_at": time.time(),
+            "turn_state": {"op": "task-propose", "status": "running", "pid": sleeper.pid,
+                           "pid_start": _proc_start(sleeper.pid), "since": time.time()},
+        })
+        live_out = spool_path(live)
+        live_out.write_text("live\n")
+        report = cleanup_orphan_spools()
+        assert not path.exists() and not dead_out.exists() and not dead_err.exists()
+        assert live_out.is_file() and report["kept"] >= 1
+        from grok_bot_build_bridge.state.paths import user_config_root
+        stored = json.loads((user_config_root() / "tasks" / f"{dead}.json").read_text())
+        assert "turn_state" not in stored
+    finally:
+        sleeper.kill()
+        sleeper.wait()
     fields = _context_fields(ContextError("context_too_large", "over", needed_bytes=20000, budget_bytes=16384))
     assert fields["needed_bytes"] == 20000 and fields["budget_bytes"] == 16384
     assert "hunk" in fields["hint"]
+    skipped = _shrink_warnings({
+        "instruction": "rewrite state.fire to map.fire",
+        "bases": {"a.js": "state.fire = function () {}\n"},
+        "proposed": {"a.js": "map.fire = function () {}\n"},
+    })
+    assert not any("state.fire" in note for note in skipped)
 
 
 def test_version_flag():

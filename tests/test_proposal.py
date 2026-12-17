@@ -129,7 +129,9 @@ def test_model_declined_note_and_edit_diagnostics():
     assert err.value.code == "edit_not_found"
     assert err.value.extra["path"] == "notes/a.txt" and err.value.extra["edit_index"] == 1
     assert err.value.extra["match_count"] == 0
-    assert "return a - b" in err.value.extra["nearest_line"]
+    assert err.value.extra["nearest_line"].startswith("    return a - b")
+    assert err.value.extra["search_indent"] == 0 and err.value.extra["nearest_indent"] == 4
+    assert "search has 0 leading spaces, nearest line has 4" in err.value.message
     kept = parse_edits(json.dumps({
         "schema": "gbbb.file_edits/v1",
         "files": [{"path": "notes/a.txt", "edits": [{"search": "    return a - b", "replace": "return a + b"}]}],

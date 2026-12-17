@@ -31,7 +31,7 @@ from .runner.plan import ASK_MAX_PROMPT_BYTES, PlanError, validate_ask_prompt
 from .snapshot_posix import DIR_FLAGS, FILES_DIR, MARK_COMPLETE, MARK_INCOMPLETE, SnapshotError
 
 MAX_CONTEXT_FILES = 8
-MAX_QUESTION_BYTES = 1024
+MAX_QUESTION_BYTES = 4096
 _PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,7}$")
 _BAD = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
 _FENCE = re.compile(r"<<<\s*(?:GBBB|END)", re.IGNORECASE)

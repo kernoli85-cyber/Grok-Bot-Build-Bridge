@@ -681,7 +681,17 @@ def _maybe_decline(obj: Any, schema: str) -> None:
     raise ProposalError("proposal_empty", "replacement lists no files")
 
 
+def _leading_spaces(value: str) -> int:
+    count = 0
+    for ch in value:
+        if ch not in " \t":
+            break
+        count += 1
+    return count
+
+
 def _nearest_line(text: str, search: str) -> str:
+    """Closest source line, including its leading whitespace."""
     import difflib
     needle = search.strip()
     if not needle:
@@ -695,32 +705,29 @@ def _nearest_line(text: str, search: str) -> str:
         score = difflib.SequenceMatcher(None, needle[:200], stripped[:200]).ratio()
         if score > ratio:
             ratio = score
-            best = stripped[:120]
+            best = line[:120]
     return best if ratio >= 0.45 else ""
 
 
 def _edit_error(code: str, path: str, index: int, count: int, text: str, search: str) -> None:
-    nearest = _nearest_line(text, search if isinstance(search, str) else "")
+    query = search if isinstance(search, str) else ""
+    nearest = _nearest_line(text, query)
     message = f"{path} edit {index}: search matched {count} times"
-    if nearest:
-        message += f"; nearest line: {nearest}"
     extra: dict[str, Any] = {"path": path, "edit_index": index, "match_count": count}
     if nearest:
+        search_indent = _leading_spaces(query)
+        nearest_indent = _leading_spaces(nearest)
+        message += f"; nearest line: {nearest}"
         extra["nearest_line"] = nearest
+        extra["search_indent"] = search_indent
+        extra["nearest_indent"] = nearest_indent
+        if search_indent != nearest_indent:
+            message += (f"; search has {search_indent} leading spaces, "
+                        f"nearest line has {nearest_indent}")
     raise ProposalError(code, message, **extra)
 
 
-def _preserve_indent(text: str, search: str, replace: str) -> str:
-    """Keep the matched line's indent when the search starts at column 0 of that line."""
-    idx = text.find(search)
-    if idx < 0:
-        return replace
-    line_start = text.rfind("\n", 0, idx) + 1
-    if text[line_start:idx] != "":
-        return replace
-    line_end = text.find("\n", idx)
-    line = text[line_start: len(text) if line_end < 0 else line_end]
-    indent = line[: len(line) - len(line.lstrip(" \t"))]
+def _indent_block(replace: str, indent: str) -> str:
     if not indent:
         return replace
     parts = replace.split("\n")
@@ -732,6 +739,30 @@ def _preserve_indent(text: str, search: str, replace: str) -> str:
                 part = indent + part[have:]
         fixed.append(part)
     return "\n".join(fixed)
+
+
+def _preserve_indent(text: str, search: str, replace: str) -> tuple[int, int, str]:
+    """Return the span to replace and the indented replacement.
+
+    When only spaces or tabs sit before the match, that prefix is applied to
+    every line of the replacement and the prefix itself is part of the span,
+    so an insert does not drop the anchor line's indent.
+    """
+    idx = text.find(search)
+    end = idx + len(search) if idx >= 0 else 0
+    if idx < 0:
+        return idx, end, replace
+    line_start = text.rfind("\n", 0, idx) + 1
+    prefix = text[line_start:idx]
+    if prefix and set(prefix) <= {" ", "\t"}:
+        return line_start, end, _indent_block(replace, prefix)
+    if prefix == "":
+        line_end = text.find("\n", idx)
+        line = text[line_start: len(text) if line_end < 0 else line_end]
+        indent = line[: len(line) - len(line.lstrip(" \t"))]
+        if indent:
+            return idx, end, _indent_block(replace, indent)
+    return idx, end, replace
 
 
 def _apply_edit(text: str, edit: dict, *, path: str, index: int) -> tuple[str, list[str]]:
@@ -753,10 +784,10 @@ def _apply_edit(text: str, edit: dict, *, path: str, index: int) -> tuple[str, l
         count = text.count(search)
         if count != 1:
             _edit_error("edit_not_found" if count == 0 else "edit_ambiguous", path, index, count, text, search)
-        replace = _preserve_indent(text, search, replace)
+        start, end, replace = _preserve_indent(text, search, replace)
         touched = [line.strip()[:80] for line in search.splitlines() if line.strip()]
         touched.extend(line.strip()[:80] for line in replace.splitlines() if line.strip())
-        return text.replace(search, replace, 1), touched
+        return text[:start] + replace + text[end:], touched
     start, end = edit.get("start_line"), edit.get("end_line")
     if isinstance(start, bool) or isinstance(end, bool) or not isinstance(start, int) or not isinstance(end, int):
         raise ProposalError("proposal_wrong_schema", "line numbers must be integers")

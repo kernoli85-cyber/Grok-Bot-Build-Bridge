@@ -1238,7 +1238,8 @@ def _shrink_warnings(saved: dict) -> list[str]:
         if len(old) >= 200 and len(new) < int(len(old) * 0.6):
             pct = 100 - int(100 * len(new) / max(len(old), 1))
             warnings.append(f"{path} shrinks by about {pct}%")
-        missing = _lost_defs(old, new)
+        named = _instruction_names(saved)
+        missing = [name for name in _lost_defs(old, new) if name not in named]
         if missing:
             warnings.append(f"{path} drops definitions: {', '.join(missing[:8])}")
         if os.path.splitext(path)[1].lower() in {".html", ".htm"}:
@@ -1248,9 +1249,17 @@ def _shrink_warnings(saved: dict) -> list[str]:
 
 def _mentioned(instruction: str) -> set[str]:
     import re
-    words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", instruction or ""))
+    words = set(re.findall(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+", instruction or ""))
+    words.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", instruction or ""))
     words.update(re.findall(r"""['\"]([^'\"]{2,})['\"]""", instruction or ""))
     return words
+
+
+def _instruction_names(saved: dict) -> set[str]:
+    instruction = saved.get("instruction") or ""
+    if not isinstance(instruction, str):
+        return set()
+    return _mentioned(instruction)
 
 
 def _scope_warnings(saved: dict) -> list[str]:
@@ -1310,13 +1319,15 @@ def _reference_warnings(saved: dict, source: str) -> list[str]:
     import re
     bases = saved.get("bases") or {}
     proposed = saved.get("proposed") or {}
+    named = _instruction_names(saved)
     dropped: list[tuple[str, str]] = []
     for path, new in proposed.items():
         old = bases.get(path, "")
         if not isinstance(old, str) or not isinstance(new, str):
             continue
         for name in _lost_defs(old, new):
-            dropped.append((path, name))
+            if name not in named:
+                dropped.append((path, name))
         if os.path.splitext(path)[1].lower() in {".html", ".htm"}:
             for name in sorted(_html_ids(old) - _html_ids(new)):
                 dropped.append((path, name))
@@ -1855,6 +1866,14 @@ def run_selftest() -> dict[str, Any]:
         })
         edited = parse_edits(hunk_text, ["app.py"], {"app.py": "def keep():\n" + indented})
         mark("hunk_keeps_indent", edited["app.py"].splitlines()[-1] == "    return 2")
+        inserted = parse_edits(json.dumps({
+            "schema": "gbbb.file_edits/v1",
+            "files": [{"path": "app.py", "edits": [
+                {"search": "anchor()", "replace": "before()\nanchor()\nafter()"},
+            ]}],
+        }), ["app.py"], {"app.py": "def keep():\n    anchor()\n"})
+        mark("hunk_indent_around_anchor", inserted["app.py"].splitlines()[1:] == [
+            "    before()", "    anchor()", "    after()"])
         page = '<script src="a.js"></script>\n<script src="b.js"></script>\n<div id="map"></div>\n'
         sim = os.path.join(source, "sim.js")
         with open(sim, "w", encoding="utf-8") as handle:
@@ -2018,6 +2037,33 @@ def _pytest_report(python: str) -> dict[str, Any]:
     return report
 
 
+def _spool_in_use(task_id: str) -> bool:
+    """True only when a live process still owns this turn."""
+    try:
+        doc = _read_task(task_id)
+    except CollabError:
+        return False
+    if doc.get("phase") == "closed":
+        return False
+    state = doc.get("turn_state")
+    if not isinstance(state, dict) or state.get("status") != "running":
+        return False
+    return _pid_alive(state.get("pid"), state.get("pid_start")) is True
+
+
+def _clear_dead_turn(task_id: str) -> None:
+    try:
+        doc = _read_task(task_id)
+    except CollabError:
+        return
+    state = doc.get("turn_state")
+    if not isinstance(state, dict) or state.get("status") != "running":
+        return
+    if doc.get("phase") == "closed" or _pid_alive(state.get("pid"), state.get("pid_start")) is not True:
+        doc.pop("turn_state", None)
+        _write_task(doc)
+
+
 def cleanup_orphan_spools() -> dict[str, int]:
     """Delete spool files that are not an in-progress turn. No model call and no project writes."""
     from .state.paths import user_state_root
@@ -2034,15 +2080,10 @@ def cleanup_orphan_spools() -> dict[str, int]:
             continue
         if path.name not in {f"{task_id}.out", f"{task_id}.err", f"{task_id}.out.err"}:
             continue
-        running = False
-        try:
-            state = _read_task(task_id).get("turn_state")
-            running = isinstance(state, dict) and state.get("status") == "running"
-        except CollabError:
-            running = False
-        if running:
+        if _spool_in_use(task_id):
             kept += 1
             continue
+        _clear_dead_turn(task_id)
         try:
             os.unlink(path)
             removed += 1

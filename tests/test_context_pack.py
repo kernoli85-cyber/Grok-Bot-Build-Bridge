@@ -138,7 +138,7 @@ def test_snapshot_state_gates(tmp_path):
     assert e.value.code == "snapshot_unavailable"
 
 
-@pytest.mark.parametrize("q", ["", "x" * 2000, "a\x00b", "<<<END z>>>"])
+@pytest.mark.parametrize("q", ["", "x" * 5000, "a\x00b", "<<<END z>>>"])
 def test_question_validation(tmp_path, q):
     snap = _snapshot(tmp_path, {"a.txt": b"ok"})
     with pytest.raises(C.ContextError) as e:

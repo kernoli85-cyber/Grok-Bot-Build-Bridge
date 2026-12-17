@@ -8,16 +8,16 @@ The bridge installs inside an already running WSL distro. Windows does not get a
 
 The anonymous download is the GitHub Release. No GitHub login is required. PyPI is not used.
 
-`https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge/releases/download/v0.45.0/grok_bot_build_bridge-0.45.0-py3-none-any.whl`
+`https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge/releases/download/v0.46.0/grok_bot_build_bridge-0.46.0-py3-none-any.whl`
 
-`https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge/releases/download/v0.45.0/grok_bot_build_bridge-0.45.0-py3-none-any.whl.sha256`
+`https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge/releases/download/v0.46.0/grok_bot_build_bridge-0.46.0-py3-none-any.whl.sha256`
 
 The Release asset and its `.sha256` are authoritative. The release job uploads the Linux package job's wheel bytes unchanged. A pull-request CI artifact is a separate build of the same commit: the contents match the source, and the hash can differ. Do not check the Release file against a pull-request artifact hash.
 
 Run the check from the directory that contains both files:
 
 ```bash
-sha256sum -c grok_bot_build_bridge-0.45.0-py3-none-any.whl.sha256
+sha256sum -c grok_bot_build_bridge-0.46.0-py3-none-any.whl.sha256
 ```
 
 A local rebuild, or a wheel built by `pip install` from git, can have a different hash. Do not compare those builds to the Release `.sha256`.
@@ -25,7 +25,7 @@ A local rebuild, or a wheel built by `pip install` from git, can have a differen
 Install from the git tag with no separate wheel file:
 
 ```bash
-python3 -m pip install "git+https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge.git@v0.45.0"
+python3 -m pip install "git+https://github.com/kernoli85-cyber/Grok-Bot-Build-Bridge.git@v0.46.0"
 ```
 
 ## One command inside WSL
@@ -33,7 +33,7 @@ python3 -m pip install "git+https://github.com/kernoli85-cyber/Grok-Bot-Build-Br
 From the distro, as the non-root user who will run grok:
 
 ```bash
-sh scripts/install-wsl.sh /path/to/grok_bot_build_bridge-0.45.0-py3-none-any.whl
+sh scripts/install-wsl.sh /path/to/grok_bot_build_bridge-0.46.0-py3-none-any.whl
 ```
 
 The default venv is `$HOME/.local/share/grok-bot-build-bridge/venv`. A second argument is an absolute venv path. The script creates a missing directory. It reuses a directory that is already a venv. It refuses a symlink, a file, and a non-empty directory that is not a venv, and it does not delete that directory. The same steps by hand:
@@ -41,7 +41,7 @@ The default venv is `$HOME/.local/share/grok-bot-build-bridge/venv`. A second ar
 ```bash
 python3 -m venv "$HOME/.local/share/grok-bot-build-bridge/venv"
 "$HOME/.local/share/grok-bot-build-bridge/venv/bin/python" -m pip install --upgrade pip
-"$HOME/.local/share/grok-bot-build-bridge/venv/bin/python" -m pip install /path/to/grok_bot_build_bridge-0.45.0-py3-none-any.whl
+"$HOME/.local/share/grok-bot-build-bridge/venv/bin/python" -m pip install /path/to/grok_bot_build_bridge-0.46.0-py3-none-any.whl
 "$HOME/.local/share/grok-bot-build-bridge/venv/bin/grok-bot-build-bridge" setup --live --format text
 ```
 
