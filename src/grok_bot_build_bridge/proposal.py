@@ -26,6 +26,7 @@ from .context_pack import (
     _open_snapshot,
     _read_one,
     _text,
+    normalize_plain_text,
 )
 from .runner.plan import ASK_MAX_PROMPT_BYTES, PlanError, validate_ask_prompt
 
@@ -169,8 +170,10 @@ def pack_proposal(snapshot_dir: str, selections: list[str], instruction: str, *,
                   ) -> tuple[PackedContext, list[tuple[str, str]]]:
     if fmt not in FORMATS:
         raise ContextError("instruction_invalid", "replacement format must be json-v1, literal-v1, or native-schema-v1")
-    note = (instruction or "").strip()
-    if not note or len(note.encode()) > MAX_QUESTION_BYTES or _BAD.search(note) or _FENCE.search(note):
+    note = normalize_plain_text(instruction or "").strip()
+    if note and _BAD.search(note):
+        raise ContextError("instruction_invalid", "instruction must not contain control characters")
+    if not note or len(note.encode()) > MAX_QUESTION_BYTES or _FENCE.search(note):
         raise ContextError("instruction_invalid",
                            f"instruction must be 1..{MAX_QUESTION_BYTES} bytes of plain text")
     if extra_note:

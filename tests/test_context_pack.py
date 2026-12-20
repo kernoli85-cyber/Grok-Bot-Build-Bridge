@@ -146,6 +146,16 @@ def test_question_validation(tmp_path, q):
     assert e.value.code == "question_invalid"
 
 
+def test_question_normalizes_crlf(tmp_path):
+    snap = _snapshot(tmp_path, {"a.txt": b"ok"})
+    packed = C.pack_context(snap, ["a.txt"], "first line\r\nsecond line")
+    assert packed.prompt.endswith("QUESTION: first line\nsecond line")
+    with pytest.raises(C.ContextError) as e:
+        C.pack_context(snap, ["a.txt"], "bad\x00question")
+    assert e.value.code == "question_invalid"
+    assert e.value.message == "question must not contain control characters"
+
+
 def test_no_fd_leak(tmp_path):
     snap = _snapshot(tmp_path, {"a.txt": b"ok"})
     before = len(os.listdir("/proc/self/fd")) if sys.platform.startswith("linux") else None

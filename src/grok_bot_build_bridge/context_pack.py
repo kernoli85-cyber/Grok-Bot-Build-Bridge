@@ -35,6 +35,13 @@ MAX_QUESTION_BYTES = 4096
 _PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,7}$")
 _BAD = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
 _FENCE = re.compile(r"<<<\s*(?:GBBB|END)", re.IGNORECASE)
+
+
+def normalize_plain_text(value: str) -> str:
+    """Turn CRLF and bare CR into LF. Other characters stay as they are."""
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
 
 PREAMBLE = (
@@ -158,8 +165,10 @@ def pack_context(snapshot_dir: str, selections: list[str], question: str,
     for s in selections:
         if not isinstance(s, str) or not _PATH_RE.match(s) or any(p in (".", "..") for p in s.split("/")):
             raise ContextError("selection_invalid", "selection must be a plain relative path [A-Za-z0-9._/-]")
-    q = (question or "").strip()
-    if not q or len(q.encode()) > MAX_QUESTION_BYTES or _BAD.search(q) or _FENCE.search(q):
+    q = normalize_plain_text(question or "").strip()
+    if q and _BAD.search(q):
+        raise ContextError("question_invalid", "question must not contain control characters")
+    if not q or len(q.encode()) > MAX_QUESTION_BYTES or _FENCE.search(q):
         raise ContextError("question_invalid", f"question must be 1..{MAX_QUESTION_BYTES} bytes of plain text")
     uid = os.getuid()
     sfd, ffd = _open_snapshot(snapshot_dir)

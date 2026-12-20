@@ -542,7 +542,10 @@ def run_invoke(raw: bytes) -> int:
             info["source"], info["files"], info["instruction"], info["key"], info["replacement_format"])
         if list(now) != list(info["bases"]):
             raise ProposalError("source_changed", "selected files changed during the call")
-        nonce = proposal_nonce(info["key"], list(info["bases"]), str(info["instruction"] or "").strip())
+        from .context_pack import normalize_plain_text
+        nonce = proposal_nonce(
+            info["key"], list(info["bases"]),
+            normalize_plain_text(str(info["instruction"] or "")).strip())
         repairs: list[str] = []
         reader = None
         if isinstance(info.get("source"), str):

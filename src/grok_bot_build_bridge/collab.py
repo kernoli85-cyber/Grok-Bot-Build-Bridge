@@ -435,9 +435,14 @@ def _files(value: Any) -> list[str]:
 
 
 def _text(value: Any, label: str) -> str:
-    from .context_pack import MAX_QUESTION_BYTES, _BAD
-    if not isinstance(value, str) or not value.strip() or _BAD.search(value):
+    from .context_pack import MAX_QUESTION_BYTES, _BAD, normalize_plain_text
+    if not isinstance(value, str):
         raise CollabError("field_invalid", f"{label} must be short plain text")
+    value = normalize_plain_text(value)
+    if not value.strip():
+        raise CollabError("field_invalid", f"{label} must be short plain text")
+    if _BAD.search(value):
+        raise CollabError("field_invalid", f"{label} must not contain control characters")
     size = len(value.encode())
     if size > MAX_QUESTION_BYTES:
         raise CollabError(
@@ -1285,6 +1290,14 @@ def _instruction_names(saved: dict) -> set[str]:
     return _mentioned(instruction)
 
 
+def _pins_lines(instruction: str) -> bool:
+    """True when the instruction names specific line numbers."""
+    import re
+    return bool(re.search(
+        r"(?i)(?:\bL\d+\b|\blines?\s+\d+(?:\s*(?:[-–—]|to)\s*\d+)?)",
+        instruction or ""))
+
+
 def _scope_warnings(saved: dict) -> list[str]:
     """Flag renamed identifiers and edits that the instruction does not name."""
     import difflib
@@ -1293,6 +1306,7 @@ def _scope_warnings(saved: dict) -> list[str]:
     if not isinstance(instruction, str):
         return []
     named = _mentioned(instruction)
+    pinned = _pins_lines(instruction)
     warnings = []
     token = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{5,}\b")
     bases = saved.get("bases") or {}
@@ -1315,7 +1329,7 @@ def _scope_warnings(saved: dict) -> list[str]:
                 break
         if renames:
             warnings.append(f"{path} renames identifiers the instruction does not name: {', '.join(renames)}")
-        if not named:
+        if not named or not pinned:
             continue
         old_lines = old.splitlines()
         ranges = []
@@ -1922,6 +1936,34 @@ def run_selftest() -> dict[str, Any]:
                 and exc.extra.get("nearest_excerpt") == nearest
                 and exc.extra.get("diff_column") == 14)
         mark("edit_not_found_column", column_ok)
+        try:
+            multiline = _text("Change keep.\r\nLeave other lines.\rDone.", "instruction")
+            crlf_ok = multiline == "Change keep.\nLeave other lines.\nDone."
+        except CollabError:
+            crlf_ok = False
+        mark("instruction_crlf_multiline", crlf_ok)
+        control_rejected = False
+        try:
+            _text("Change keep.\x00now", "instruction")
+        except CollabError as exc:
+            control_rejected = (
+                exc.code == "field_invalid"
+                and exc.message == "instruction must not contain control characters")
+        mark("instruction_control_rejected", control_rejected)
+        scope_base = "def keep():\n    return 1\nmarker = 1\n"
+        scope_new = "def keep():\n    return 1\nmarker = 2\n"
+        unpinned = _scope_warnings({
+            "instruction": "Change keep",
+            "bases": {"app.py": scope_base},
+            "proposed": {"app.py": scope_new},
+        })
+        pinned = _scope_warnings({
+            "instruction": "Change keep on line 1",
+            "bases": {"app.py": scope_base},
+            "proposed": {"app.py": scope_new},
+        })
+        mark("line_scope_unpinned", not any("changes lines" in item for item in unpinned))
+        mark("line_scope_pinned", any("changes lines the instruction does not name" in item for item in pinned))
         page = '<script src="a.js"></script>\n<script src="b.js"></script>\n<div id="map"></div>\n'
         sim = os.path.join(source, "sim.js")
         with open(sim, "w", encoding="utf-8") as handle:

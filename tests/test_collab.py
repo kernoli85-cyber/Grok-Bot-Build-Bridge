@@ -717,6 +717,8 @@ def test_selftest_command_is_model_free(capsys):
     assert main(["selftest"]) == 0
     out = capsys.readouterr().out
     assert "preview_shrink: passed" in out and "preview_syntax: passed" in out
+    assert "instruction_crlf_multiline: passed" in out and "instruction_control_rejected: passed" in out
+    assert "line_scope_unpinned: passed" in out and "line_scope_pinned: passed" in out
     assert "repin_keeps_session: passed" in out and out.strip().endswith("selftest: passed")
 
 
@@ -1079,6 +1081,34 @@ def test_instruction_length_names_the_budget_and_syntax_blocks_apply(monkeypatch
         assert exc.message == "instruction must be 1..4096 bytes, got 4500"
     else:
         raise AssertionError("oversize instruction was accepted")
+
+
+def test_instruction_normalizes_crlf_and_rejects_controls():
+    from grok_bot_build_bridge.collab import CollabError, _scope_warnings, _text
+    assert _text("Change add.\r\nKeep mul.\rDone.", "instruction") == "Change add.\nKeep mul.\nDone."
+    assert _text("Change add.\nKeep mul.", "instruction") == "Change add.\nKeep mul."
+    try:
+        _text("Change add.\x0bnow", "instruction")
+    except CollabError as exc:
+        assert exc.code == "field_invalid"
+        assert exc.message == "instruction must not contain control characters"
+    else:
+        raise AssertionError("control character was accepted")
+    base = "def keep():\n    return 1\nmarker = 1\n"
+    edited = "def keep():\n    return 1\nmarker = 2\n"
+    loose = _scope_warnings({
+        "instruction": "Follow SPEC.md and change keep",
+        "bases": {"app.py": base},
+        "proposed": {"app.py": edited},
+        "context_files": ["SPEC.md"],
+    })
+    assert not any("changes lines" in note for note in loose)
+    pinned = _scope_warnings({
+        "instruction": "Change keep on lines 1-2",
+        "bases": {"app.py": base},
+        "proposed": {"app.py": edited},
+    })
+    assert any("changes lines the instruction does not name: L3" in note for note in pinned)
 
 
 def test_version_flag():

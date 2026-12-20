@@ -144,6 +144,43 @@ def test_identical_content_parses():
     assert found == {"notes/a.txt": "same\n"}
 
 
+def test_pack_proposal_normalizes_crlf_instruction(tmp_path):
+    import os
+    import threading
+    from grok_bot_build_bridge import snapshot_posix as S
+    from grok_bot_build_bridge.context_pack import ContextError
+    from grok_bot_build_bridge.proposal import pack_proposal
+
+    if os.name != "posix" or os.geteuid() == 0:
+        return
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "notes").mkdir()
+    (repo / "notes" / "a.txt").write_text("ok\n")
+    for path in [repo, repo / "notes", repo / "notes" / "a.txt"]:
+        os.chmod(path, 0o755 if path.is_dir() else 0o644)
+    stage = tmp_path / "stage"
+    stage.mkdir(mode=0o700)
+    report = S.read_selection(str(repo), ["notes/a.txt"])
+    read_fd, write_fd = os.pipe()
+    thread = threading.Thread(target=lambda: (S.send_report(report, write_fd, deadline_s=20), os.close(write_fd)))
+    thread.start()
+    received = S.receive_snapshot(read_fd, str(stage), deadline_s=20)
+    thread.join()
+    os.close(read_fd)
+    packed, _texts = pack_proposal(
+        received.snapshot_dir, ["notes/a.txt"], "Change a.\r\nKeep b.",
+        consent_key=b"k" * 32)
+    assert packed.prompt.endswith("INSTRUCTION: Change a.\nKeep b.")
+    try:
+        pack_proposal(received.snapshot_dir, ["notes/a.txt"], "bad\x00text", consent_key=b"k" * 32)
+    except ContextError as exc:
+        assert exc.code == "instruction_invalid"
+        assert exc.message == "instruction must not contain control characters"
+    else:
+        raise AssertionError("control character was accepted")
+
+
 def test_diagnostic_categories_do_not_include_text():
     prose = "def add(a, b):\n    return a + b\n"
     diag = model_text_diagnostic(prose, extraction_key="text", stdout_truncated=False)

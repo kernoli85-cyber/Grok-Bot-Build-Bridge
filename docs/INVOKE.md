@@ -11,7 +11,7 @@ In the distro, as the non-root user who will run grok:
 ```bash
 python3 -m venv "$HOME/.local/share/grok-bot-build-bridge/venv"
 "$HOME/.local/share/grok-bot-build-bridge/venv/bin/python" -m pip install --upgrade pip
-"$HOME/.local/share/grok-bot-build-bridge/venv/bin/python" -m pip install /path/to/grok_bot_build_bridge-0.47.0-py3-none-any.whl
+"$HOME/.local/share/grok-bot-build-bridge/venv/bin/python" -m pip install /path/to/grok_bot_build_bridge-0.48.0-py3-none-any.whl
 ```
 
 Where the wheel comes from, and the git install that does not need a wheel file, are in `docs/SETUP.md`. The absolute path `$HOME/.local/share/grok-bot-build-bridge/venv/bin/grok-bot-build-bridge` is the companion path Windows needs. The first dry-run creates `$HOME/.config/grok-bot-build-bridge/consent.key` (mode 0600). There is no model-settings file for this command. The model id and the expected `modelUsage` key travel in the request. `docs/SETUP.md` is the install and setup path, including the one command inside WSL and what `setup` prints.
@@ -65,7 +65,7 @@ Success requires Grok's `modelUsage` keys to be within the declared id and `expe
 
 ## Proposal (`op: propose`) — does not edit files
 
-`propose` asks the same protected no-tools runner for a full-file replacement of the explicitly selected POSIX text files. The instruction is plain text, like a question. It cannot add paths, flags, or commands.
+`propose` asks the same protected no-tools runner for a full-file replacement of the explicitly selected POSIX text files. The instruction is plain text, like a question. `\r\n` and a bare `\r` become `\n`, and a multi-line instruction is accepted. Other control characters are rejected. It cannot add paths, flags, or commands.
 
 `replacement_format` is `json-v1` when omitted, `literal-v1`, or `native-schema-v1`. The consent token binds the choice. `json-v1` is still the strict object with `schema` and `files`; quotes inside file text must be JSON escapes, and invalid JSON is rejected rather than repaired.
 
