@@ -1,4 +1,4 @@
-# Task collaboration (0.48.0)
+# Task collaboration (0.49.0)
 
 `invoke` can carry a short coding task across more than one call. Each call is one JSON object on stdin and one JSON object on stdout. A long task is `task-open`, then `task-status` / `task-continue` / `task-propose` / `task-apply` / `task-check`. Nothing here opens a port or edits Grok's configuration. Install and the setup report are in `docs/SETUP.md`.
 
@@ -44,7 +44,7 @@ Required: `task_id`, `instruction`. Optional: `files` (a subset of the task file
 
 ## `task-apply`
 
-Required: `task_id`. A saved proposal is required. No model call. Preview (no `confirm_apply`) returns `apply_token`, `source_writes: false`. `show_diff` is part of that preview, so the preview may set it. The write repeats the preview, including the same `show_diff`, with `confirm_apply`. A different `show_diff` is `confirm_flag_mismatch`. This is not a model-execute display flag. Files are checked before the first rename. The set is not atomic: if a later file fails, earlier files may already be replaced, `partial` is true, and there is no rollback. `files_written` lists the relative paths that were replaced.
+Required: `task_id`. A saved proposal is required. No model call. Preview (no `confirm_apply`) returns `apply_token`, `source_writes: false`, unless a syntax error is present and `allow_syntax_errors` is not true. `show_diff` is part of that preview, so the preview may set it. The write repeats the preview, including the same `show_diff`, with `confirm_apply`. A different `show_diff` is `confirm_flag_mismatch`. This is not a model-execute display flag. Files are checked before the first rename. The set is not atomic: if a later file fails, earlier files may already be replaced, `partial` is true, and there is no rollback. `files_written` lists the relative paths that were replaced.
 
 ## `task-check`
 
@@ -77,7 +77,7 @@ The consent token binds `timeout_sec`. Changing it between dry-run and execute i
 
 `watch --follow` prints the same readable lines as a one-shot `watch`, plus a heartbeat while a model call is running. Human CLI turns are not copied into the log: the bridge does not read `~/.grok`. Do not attach `codedb.snapshot`; that name is refused. Optional `context_files` on `task-open` are read-only. A `task-propose` that omits `files` does not include them. After a rejection the next propose re-injects the task goal.
 
-`task-apply` preview adds `preview_warnings` for a large shrink, dropped definitions, and, unless `syntax_check` is false, `py_compile` or `node --check` when that tool exists. `task-check` exit 5 is a warning. `task-repin` updates the pinned grok realpath and keeps the session. If the caller dies mid-turn, `task-status` shows `turn_state` and `task-recover` finishes the turn when Grok's result was spooled.
+`task-apply` preview adds `preview_warnings` for a large shrink and dropped definitions. Unless `syntax_check` is false, it also runs `py_compile` or `node --check` when that tool exists. `task-check` exit 5 is a warning. `task-repin` updates the pinned grok realpath and keeps the session. If the caller dies mid-turn, `task-status` shows `turn_state` and `task-recover` finishes the turn when Grok's result was spooled.
 
 Grok's stdout for a task turn is the spool file itself, so the bytes remain when the caller is killed. `task-recover` reads that file and does not start a new model call. `task-status` and `task-recover` clear a stale `running` turn when that process is gone and the spool is empty or not a finished result. The hint says the turn was not counted. A json-v1 proposal repairs only an unambiguous slip: one trailing `}` or `]}`, whitespace around a known key (`schema`, `files`, `path`, `content`), or an extra file whose bytes match the current file. Accepted repairs are listed in `repairs` and in the watch log. The task-open prompt treats the goal as work to remember, including paths that are not quoted yet.
 
@@ -93,7 +93,7 @@ Dropped names include `X.y = function`, `X.y = (…) =>`, `var`/`let`/`const` bi
 
 In hunk mode, a search that starts at column 0 keeps that line's indentation on the replacement. When only spaces or tabs sit before the match, that same prefix is applied to every line of the replacement, including an anchor line the model inserts before or after. Whitespace-only changes to lines the hunks did not touch are a preview warning. `edit_not_found` and `edit_ambiguous` name the file, the edit index, the match count, and the nearest line with its leading whitespace. If the indent differs, the message says `search has N leading spaces, nearest line has M`. When the indents match, `edit_not_found` also includes `search_excerpt`, `nearest_excerpt`, and `diff_column`, the 1-based column of the first character that differs. A dropped definition that the instruction names, such as rewriting `state.fire`, is not warned. `cleanup` removes a spool when the task is closed or its recorded process is not alive.
 
-Syntax findings are `syntax_errors`, separate from `preview_warnings`. `task-apply` will not write a file with a syntax error unless the envelope sets `allow_syntax_errors` to true. `syntax_check: false` skips that check.
+Syntax findings are `syntax_errors` on every `task-apply` preview and write response when the check runs. A preview with a syntax error also adds `preview_warnings` `syntax error blocks apply: ...` and omits `apply_token` unless `allow_syntax_errors` is true. `task-apply` will not write a file with a syntax error unless the envelope sets `allow_syntax_errors` to true. `syntax_check: false` skips that check.
 
 `context_too_large` includes `needed_bytes`, `budget_bytes`, and a hint to split the selection or use hunk mode with fewer context files. The prompt budget is 16 KiB. `cleanup`, and `setup`, delete spool files that are not an in-progress turn. `grok-bot-build-bridge selftest` also checks hunk indentation, HTML drops, and a cross-file reference.
 

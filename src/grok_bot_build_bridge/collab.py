@@ -1156,9 +1156,16 @@ def task_apply(obj: dict) -> tuple[dict, int]:
     except ApplyError as exc:
         raise CollabError(exc.code, exc.message) from None
     body["task_id"] = doc["task_id"]
-    body["preview_warnings"] = _content_warnings(saved, doc.get("source"))
+    warnings = _content_warnings(saved, doc.get("source"))
     if syntax_errors:
+        warnings.append("syntax error blocks apply: " + "; ".join(syntax_errors))
+    body["preview_warnings"] = warnings
+    if check_syntax:
         body["syntax_errors"] = syntax_errors
+    if (syntax_errors and not obj.get("confirm_apply")
+            and not _flag(obj, "allow_syntax_errors")):
+        body.pop("apply_token", None)
+        body["hint"] = "Pass allow_syntax_errors true to preview a write token anyway."
     if body.get("applied") and obj.get("confirm_apply"):
         from .session_watch import append_event
         selected = list(doc.get("files") or [])
@@ -1896,13 +1903,17 @@ def run_selftest() -> dict[str, Any]:
         mark("preview_dropped_def", code == 0 and "keep" in joined)
         syntax_errors = body.get("syntax_errors") or []
         mark("preview_syntax", code == 0 and any("app.py:" in item and "syntax error" in item for item in syntax_errors)
-             and not any("syntax error" in item for item in warnings))
+             and any("syntax error blocks apply" in item for item in warnings)
+             and "apply_token" not in body)
         blocked = False
         try:
             task_apply({"schema": "gbbb.invoke/v1", "op": "task-apply", "task_id": task_id,
-                        "confirm_apply": body.get("apply_token")})
+                        "confirm_apply": "preview-missing-token"})
         except CollabError as exc:
-            blocked = exc.code == "syntax_error" and open(app, encoding="utf-8").read() == base
+            blocked = (
+                exc.code == "syntax_error"
+                and bool(exc.extra.get("syntax_errors"))
+                and open(app, encoding="utf-8").read() == base)
         mark("syntax_blocks_apply", blocked)
         from .proposal import parse_edits
         indented = "    return 1\n"

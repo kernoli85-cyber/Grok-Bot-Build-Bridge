@@ -717,6 +717,7 @@ def test_selftest_command_is_model_free(capsys):
     assert main(["selftest"]) == 0
     out = capsys.readouterr().out
     assert "preview_shrink: passed" in out and "preview_syntax: passed" in out
+    assert "syntax_blocks_apply: passed" in out
     assert "instruction_crlf_multiline: passed" in out and "instruction_control_rejected: passed" in out
     assert "line_scope_unpinned: passed" in out and "line_scope_pinned: passed" in out
     assert "repin_keeps_session: passed" in out and out.strip().endswith("selftest: passed")
@@ -1081,6 +1082,59 @@ def test_instruction_length_names_the_budget_and_syntax_blocks_apply(monkeypatch
         assert exc.message == "instruction must be 1..4096 bytes, got 4500"
     else:
         raise AssertionError("oversize instruction was accepted")
+
+
+def test_task_apply_preview_exposes_syntax_errors_before_write(monkeypatch, tmp_path):
+    import hashlib
+    import time
+    _env(monkeypatch, tmp_path)
+    from grok_bot_build_bridge.collab import CollabError, _write_task, task_apply
+    from grok_bot_build_bridge.context_pack import load_or_create_consent_key
+    from grok_bot_build_bridge.proposal import proposal_token
+    from grok_bot_build_bridge.state.paths import user_config_root
+    src = tmp_path / "src"
+    src.mkdir()
+    os.chmod(src, 0o755)
+    base = "def keep():\n    return 1\n"
+    proposed = "def (\n"
+    app = src / "app.py"
+    app.write_text(base)
+    os.chmod(app, 0o644)
+    key, _created = load_or_create_consent_key(str(user_config_root() / "consent.key"))
+    files = ["app.py"]
+    bases = {"app.py": base}
+    proposed_map = {"app.py": proposed}
+    token = proposal_token(key, files, bases, proposed_map)
+    _write_task({
+        "schema": "gbbb.task/v1", "task_id": "0123456789abcdef", "source": str(src),
+        "files": files, "phase": "proposal_ready", "turns_used": 1, "turns_max": 2,
+        "created_at": time.time(),
+        "proposal": {
+            "format": "json-v1", "token": token, "files": files, "creates": [], "deletes": [],
+            "base_sha256": [hashlib.sha256(base.encode()).hexdigest()],
+            "bases": bases, "proposed": proposed_map,
+        },
+    })
+    body, code = task_apply({"schema": "gbbb.invoke/v1", "op": "task-apply",
+                             "task_id": "0123456789abcdef"})
+    assert code == 0 and body.get("mode") == "preview"
+    assert body.get("syntax_errors") and any("syntax error" in item for item in body["syntax_errors"])
+    assert any("syntax error blocks apply" in item for item in body.get("preview_warnings") or [])
+    assert "apply_token" not in body
+    assert app.read_text() == base
+    try:
+        task_apply({"schema": "gbbb.invoke/v1", "op": "task-apply",
+                    "task_id": "0123456789abcdef", "confirm_apply": "no-token"})
+    except CollabError as exc:
+        assert exc.code == "syntax_error" and exc.extra.get("syntax_errors")
+    else:
+        raise AssertionError("syntax error write was accepted")
+    allowed, allowed_code = task_apply({
+        "schema": "gbbb.invoke/v1", "op": "task-apply", "task_id": "0123456789abcdef",
+        "allow_syntax_errors": True,
+    })
+    assert allowed_code == 0 and allowed.get("apply_token") and allowed.get("syntax_errors")
+    assert app.read_text() == base
 
 
 def test_instruction_normalizes_crlf_and_rejects_controls():
