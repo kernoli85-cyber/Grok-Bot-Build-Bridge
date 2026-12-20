@@ -722,6 +722,8 @@ def test_selftest_command_is_model_free(capsys):
     assert "line_scope_unpinned: passed" in out and "line_scope_pinned: passed" in out
     assert "file_range_excerpt: passed" in out and "file_range_fits_budget: passed" in out
     assert "file_range_keeps_rest: passed" in out
+    assert "js_property_not_definition: passed" in out and "js_local_not_cross_file: passed" in out
+    assert "js_toplevel_still_warned: passed" in out
     assert "repin_keeps_session: passed" in out and out.strip().endswith("selftest: passed")
 
 
@@ -1073,6 +1075,45 @@ def test_cleanup_drops_orphan_spools_and_context_budget(monkeypatch, tmp_path):
         "proposed": {"a.js": "map.fire = function () {}\n"},
     })
     assert not any("state.fire" in note for note in skipped)
+
+
+def test_js_preview_ignores_property_writes_and_markdown_words(tmp_path):
+    from grok_bot_build_bridge.collab import _preview_warnings
+    src = tmp_path / "proj"
+    src.mkdir()
+    os.chmod(src, 0o755)
+    docs = src / "docs"
+    docs.mkdir()
+    os.chmod(docs, 0o755)
+    (docs / "ARCHITECTURE.md").write_text("Look at the helper and keep going.\n")
+    os.chmod(docs / "ARCHITECTURE.md", 0o644)
+    (src / "use.js").write_text("Iso.maxLevel();\nkeepLevel();\n")
+    os.chmod(src / "use.js", 0o644)
+    noisy = "\n".join(_preview_warnings({
+        "instruction": "Draw a polygon",
+        "bases": {"draw.js": (
+            "function draw(ctx) {\n"
+            "    ctx.font = '12px sans';\n"
+            "    ctx.textAlign = 'left';\n"
+            "    ctx.textBaseline = 'top';\n"
+            "    var at = 1;\n"
+            "    var bt = 2;\n"
+            "    return at + bt;\n"
+            "}\n"
+        )},
+        "proposed": {"draw.js": "function draw(ctx) {\n    ctx.fillRect(0, 0, 1, 1);\n}\n"},
+    }, str(src)))
+    assert "drops definitions" not in noisy
+    assert "ctx.font" not in noisy and "ctx.textAlign" not in noisy and "ctx.textBaseline" not in noisy
+    assert "drops at" not in noisy and "drops bt" not in noisy
+    assert "ARCHITECTURE.md" not in noisy
+    kept = "\n".join(_preview_warnings({
+        "instruction": "Rename the helper",
+        "bases": {"iso.js": "Iso.maxLevel = function () {}\nfunction keepLevel() { return 1; }\n"},
+        "proposed": {"iso.js": "function other() { return 1; }\n"},
+    }, str(src)))
+    assert "drops definitions:" in kept and "Iso.maxLevel" in kept and "keepLevel" in kept
+    assert "still referenced in use.js" in kept
 
 
 def test_instruction_length_names_the_budget_and_syntax_blocks_apply(monkeypatch, tmp_path):

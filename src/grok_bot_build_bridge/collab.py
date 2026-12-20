@@ -1243,14 +1243,16 @@ def _store_check_python(python: str) -> None:
 
 
 def _defined_names(text: str) -> set[str]:
-    """Names a file defines, including common JavaScript and Python assignments."""
+    """Top-level names a file defines. Indented locals and property writes are ignored."""
     import re
     found: set[str] = set()
     patterns = (
-        r"^(?:def |class |function |export function |export const )([A-Za-z_]\w*)",
-        r"^[ \t]*(?:export[ \t]+)?(?:var|let|const)[ \t]+([A-Za-z_$][\w$]*)[ \t]*=(?!=)",
+        r"^(?:export[ \t]+)?(?:async[ \t]+)?(?:def|class|function)[ \t]+([A-Za-z_$][\w$]*)",
+        r"^(?:export[ \t]+)?(?:var|let|const)[ \t]+([A-Za-z_$][\w$]*)[ \t]*=(?!=)",
         r"^([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(?!=)",
-        r"^[ \t]*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+)[ \t]*=(?!=)",
+        r"^(?:module\.)?exports\.([A-Za-z_$][\w$]*)[ \t]*=(?!=)",
+        r"^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+)[ \t]*=[ \t]*"
+        r"(?:async[ \t]+)?(?:function\b|class\b|\{|\(|[A-Za-z_$][\w$]*[ \t]*=>)",
     )
     for pattern in patterns:
         found.update(re.findall(pattern, text, re.M))
@@ -1376,12 +1378,12 @@ def _scope_warnings(saved: dict) -> list[str]:
     return warnings
 
 
-_PROJECT_EXT = {".py", ".js", ".mjs", ".cjs", ".html", ".htm", ".css", ".md", ".txt", ".json"}
+_PROJECT_EXT = {".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".html", ".htm", ".css"}
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
 
 
 def _reference_warnings(saved: dict, source: str) -> list[str]:
-    """Warn when a dropped definition is still named in another project text file."""
+    """Warn when a dropped definition is still named in another project code file."""
     import re
     bases = saved.get("bases") or {}
     proposed = saved.get("proposed") or {}
@@ -2052,6 +2054,38 @@ def run_selftest() -> dict[str, Any]:
         mark("html_dropped_ref", "drops script src:" in extra_text and "a.js" in extra_text
              and "b.js" in extra_text and "drops element ids: map" in extra_text)
         mark("cross_file_ref", "Iso.maxLevel" in extra_text and "sim.js" in extra_text)
+        docs = os.path.join(source, "docs")
+        os.mkdir(docs, 0o755)
+        note = os.path.join(docs, "ARCHITECTURE.md")
+        with open(note, "w", encoding="utf-8") as handle:
+            handle.write("Look at the value.\n")
+        os.chmod(note, 0o644)
+        noisy = _preview_warnings({
+            "instruction": "Draw a polygon",
+            "bases": {"draw.js": (
+                "function draw(ctx) {\n"
+                "    ctx.font = '12px sans';\n"
+                "    ctx.textAlign = 'left';\n"
+                "    var at = 1;\n"
+                "    var bt = 2;\n"
+                "    return at + bt;\n"
+                "}\n"
+            )},
+            "proposed": {"draw.js": "function draw(ctx) {\n    ctx.fillRect(0, 0, 1, 1);\n}\n"},
+        }, source)
+        noisy_text = "\n".join(noisy)
+        mark("js_property_not_definition", "ctx.font" not in noisy_text
+             and "ctx.textAlign" not in noisy_text and "drops definitions" not in noisy_text)
+        mark("js_local_not_cross_file", "drops at" not in noisy_text
+             and "ARCHITECTURE.md" not in noisy_text and "drops bt" not in noisy_text)
+        kept = _preview_warnings({
+            "instruction": "Rename the helper",
+            "bases": {"iso.js": "Iso.maxLevel = function () {}\nfunction keepLevel() { return 1; }\n"},
+            "proposed": {"iso.js": "function other() { return 1; }\n"},
+        }, source)
+        kept_text = "\n".join(kept)
+        mark("js_toplevel_still_warned", "Iso.maxLevel" in kept_text and "keepLevel" in kept_text
+             and "sim.js" in kept_text)
         line, col = _syntax_location(
             "app.js:2\n}\n^\nSyntaxError\n    at wrapSafe (node:internal/modules/cjs/loader:1713:18)\n",
             "app.js")
