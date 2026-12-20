@@ -181,6 +181,56 @@ def test_pack_proposal_normalizes_crlf_instruction(tmp_path):
         raise AssertionError("control character was accepted")
 
 
+def test_file_range_packs_excerpt_and_keeps_full_text(tmp_path):
+    import os
+    import threading
+    from grok_bot_build_bridge import snapshot_posix as S
+    from grok_bot_build_bridge.context_pack import ContextError
+    from grok_bot_build_bridge.proposal import excerpt_lines, pack_proposal, parse_edits
+
+    if os.name != "posix" or os.geteuid() == 0:
+        return
+    body = "".join(f"pad {n:04d} " + ("x" * 40) + "\n" for n in range(1, 401))
+    excerpt, total, lo, hi = excerpt_lines(body, 10, 12)
+    assert (total, lo, hi) == (400, 10, 12) and excerpt.startswith("pad 0010 ")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "big.py").write_text(body)
+    os.chmod(repo, 0o755)
+    os.chmod(repo / "big.py", 0o644)
+    stage = tmp_path / "stage"
+    stage.mkdir(mode=0o700)
+    report = S.read_selection(str(repo), ["big.py"])
+    read_fd, write_fd = os.pipe()
+    thread = threading.Thread(target=lambda: (S.send_report(report, write_fd, deadline_s=20), os.close(write_fd)))
+    thread.start()
+    received = S.receive_snapshot(read_fd, str(stage), deadline_s=20)
+    thread.join()
+    os.close(read_fd)
+    try:
+        pack_proposal(received.snapshot_dir, ["big.py"], "Change pad 0010.",
+                      consent_key=b"k" * 32, edit_mode="hunk")
+    except ContextError as exc:
+        assert exc.code == "context_too_large"
+    else:
+        raise AssertionError("full large file fit in the ask budget")
+    packed, texts = pack_proposal(
+        received.snapshot_dir, ["big.py"], "Change pad 0010.",
+        consent_key=b"k" * 32, edit_mode="hunk", file_ranges={"big.py": [10, 12]})
+    assert "RANGE path=big.py lines 10-12 of 400" in packed.prompt
+    assert "pad 0010 " in packed.prompt and "pad 0001 " not in packed.prompt
+    assert texts == [("big.py", body)]
+    edited = parse_edits(json.dumps({
+        "schema": "gbbb.file_edits/v1",
+        "files": [{"path": "big.py", "edits": [
+            {"search": "pad 0010 " + ("x" * 40), "replace": "pad 0010 changed"},
+        ]}],
+    }), ["big.py"], {"big.py": texts[0][1]})
+    assert edited["big.py"].startswith("pad 0001 ")
+    assert "pad 0010 changed" in edited["big.py"]
+    assert edited["big.py"].endswith("pad 0400 " + ("x" * 40) + "\n")
+
+
 def test_diagnostic_categories_do_not_include_text():
     prose = "def add(a, b):\n    return a + b\n"
     diag = model_text_diagnostic(prose, extraction_key="text", stdout_truncated=False)

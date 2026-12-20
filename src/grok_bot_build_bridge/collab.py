@@ -109,7 +109,7 @@ def _read_task(task_id: str) -> dict:
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid() \
                 or stat.S_IMODE(st.st_mode) & 0o077:
             raise CollabError("task_store_unsafe", "task file is not a private regular file")
-        raw = os.read(fd, 1_000_000)
+        raw = os.read(fd, 2_000_000)
     finally:
         os.close(fd)
     try:
@@ -217,6 +217,25 @@ def _session_token(value: Any) -> str:
     if not isinstance(value, str) or not _SESSION_RE.fullmatch(value):
         raise CollabError("field_invalid", "session id must be a short token")
     return value
+
+
+def _file_ranges(value: Any, selected: list[str]) -> dict[str, list[int]]:
+    if not isinstance(value, dict):
+        raise CollabError("field_invalid", "file_ranges must be an object of path to [start_line, end_line]")
+    known = set(selected)
+    out: dict[str, list[int]] = {}
+    for path, span in value.items():
+        if not isinstance(path, str) or path not in known:
+            raise CollabError("field_invalid", "file_ranges paths must be selected propose files")
+        if (not isinstance(span, list) or len(span) != 2
+                or isinstance(span[0], bool) or isinstance(span[1], bool)
+                or not isinstance(span[0], int) or not isinstance(span[1], int)
+                or not 1 <= span[0] <= span[1]):
+            raise CollabError(
+                "field_invalid",
+                "file_ranges values must be [start_line, end_line] with 1 <= start_line <= end_line")
+        out[path] = [span[0], span[1]]
+    return out
 
 
 def _rel_list(value: Any, label: str) -> list[str]:
@@ -467,7 +486,7 @@ def _context_fields(exc: ContextError) -> dict[str, Any]:
     extra = {key: value for key, value in (exc.info or {}).items() if isinstance(value, int)}
     if exc.code == "context_too_large":
         extra["hint"] = ("The packed prompt is over the budget. Split the selection, "
-                         "or use edit_mode hunk with fewer context files.")
+                         "or use edit_mode hunk with file_ranges and fewer context files.")
     return extra
 
 
@@ -1048,6 +1067,9 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     edit_mode = obj.get("edit_mode", "full")
     if edit_mode not in ("full", "hunk"):
         raise CollabError("field_invalid", "edit_mode must be full or hunk")
+    ranges = _file_ranges(obj.get("file_ranges"), files) if "file_ranges" in obj else {}
+    if ranges and edit_mode != "hunk":
+        raise CollabError("field_invalid", "file_ranges requires edit_mode hunk")
     for name in ("show_proposal", "save_proposal", "return_replacement"):
         if _flag(obj, name) and not execute:
             raise CollabError("field_invalid", f"{name} requires execute")
@@ -1071,7 +1093,7 @@ def task_propose(obj: dict) -> tuple[dict, int]:
             packed, texts, _skipped = stage_proposal(
                 doc["source"], files, instruction, key, fmt, create=create,
                 extra_note="\n".join(notes), context=list(doc.get("context_files") or []),
-                edit_mode=edit_mode)
+                edit_mode=edit_mode, file_ranges=ranges)
         except ContextError as exc:
             raise CollabError(exc.code, exc.message, **_context_fields(exc)) from None
         except SnapshotError as exc:
@@ -1083,7 +1105,7 @@ def task_propose(obj: dict) -> tuple[dict, int]:
     prompt_hash = hashlib.sha256(packed.prompt.encode()).hexdigest() if packed else hashlib.sha256(b"").hexdigest()
     binding = {
         "op": "task-propose", "task_id": doc["task_id"], "files": files, "create": create,
-        "delete": delete, "format": fmt, "edit_mode": edit_mode,
+        "delete": delete, "format": fmt, "edit_mode": edit_mode, "file_ranges": ranges,
         "instruction_sha256": hashlib.sha256(instruction.encode()).hexdigest(),
         "prompt_sha256": prompt_hash, "timeout_sec": timeout_sec, "max_turns": 1,
         "executable": doc["executable"], "executable_realpath": doc.get("executable_realpath"),
@@ -1931,6 +1953,37 @@ def run_selftest() -> dict[str, Any]:
         }), ["app.py"], {"app.py": "def keep():\n    anchor()\n"})
         mark("hunk_indent_around_anchor", inserted["app.py"].splitlines()[1:] == [
             "    before()", "    anchor()", "    after()"])
+        from .proposal import excerpt_lines, parse_edits as apply_hunks
+        window, total, lo, hi = excerpt_lines("".join(f"line {n} keep\n" for n in range(1, 41)), 10, 12)
+        mark("file_range_excerpt", window == "line 10 keep\nline 11 keep\nline 12 keep\n"
+             and total == 40 and lo == 10 and hi == 12)
+        big = "".join(f"pad {n:04d} " + ("x" * 40) + "\n" for n in range(1, 401))
+        ranged = apply_hunks(json.dumps({
+            "schema": "gbbb.file_edits/v1",
+            "files": [{"path": "big.py", "edits": [{"search": "pad 0010 " + ("x" * 40),
+                                                   "replace": "pad 0010 changed"}]}],
+        }), ["big.py"], {"big.py": big})
+        mark("file_range_keeps_rest", ranged["big.py"].startswith("pad 0001 ")
+             and "pad 0010 changed" in ranged["big.py"]
+             and ranged["big.py"].endswith("pad 0400 " + ("x" * 40) + "\n")
+             and ranged["big.py"].count("\n") == 400)
+        from .proposal import stage_proposal
+        big_path = os.path.join(source, "big.py")
+        with open(big_path, "w", encoding="utf-8") as handle:
+            handle.write(big)
+        os.chmod(big_path, 0o644)
+        too_big = False
+        try:
+            stage_proposal(source, ["big.py"], "Change pad 0010.", key, edit_mode="hunk")
+        except ContextError as exc:
+            too_big = exc.code == "context_too_large"
+        packed_range, range_texts, _skipped = stage_proposal(
+            source, ["big.py"], "Change pad 0010.", key, edit_mode="hunk",
+            file_ranges={"big.py": [10, 12]})
+        mark("file_range_fits_budget", too_big
+             and "RANGE path=big.py lines 10-12 of 400" in packed_range.prompt
+             and "pad 0001 " not in packed_range.prompt
+             and range_texts == [("big.py", big)])
         from .proposal import ProposalError
         slipped = "const name = 'ok';"
         nearest = 'const name = "ok";'

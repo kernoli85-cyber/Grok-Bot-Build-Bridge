@@ -61,6 +61,8 @@ HUNK_PREAMBLE = (
     "search must occur exactly once in that file. A second match is rejected.\n"
     'A line edit is {"start_line":1,"end_line":1,"replace":"new line\\n"}. Lines are 1-based and inclusive.\n'
     "Change only the lines the instruction asks for. Leave every other line out of the edits.\n"
+    "A RANGE line means only those original lines are quoted. Copy search text from the quote. "
+    "Line numbers in edits are the original file line numbers.\n"
     'Shape: {"schema":"gbbb.file_edits/v1","files":[{"path":"notes/a.txt","edits":[{"search":"old","replace":"new"}]}]}\n'
 )
 EDIT_SCHEMA = "gbbb.file_edits/v1"
@@ -81,7 +83,22 @@ def _no_dupes(pairs: list[tuple[str, Any]]) -> dict:
     return out
 
 
-def _load_texts(snapshot_dir: str, selections: list[str]) -> list[tuple[str, str]]:
+MAX_RANGE_FILE_BYTES = 256 * 1024
+
+
+def excerpt_lines(text: str, start: int, end: int) -> tuple[str, int, int, int]:
+    """Return the inclusive line window, clamped to the file, plus total lines."""
+    lines = text.splitlines(keepends=True)
+    total = len(lines)
+    if total == 0:
+        return "", 0, 0, 0
+    lo = min(max(start, 1), total)
+    hi = min(max(end, lo), total)
+    return "".join(lines[lo - 1:hi]), total, lo, hi
+
+
+def _load_texts(snapshot_dir: str, selections: list[str], *,
+                cap: int = ASK_MAX_PROMPT_BYTES) -> list[tuple[str, str]]:
     if not selections or len(selections) > MAX_CONTEXT_FILES:
         raise ContextError("selection_invalid", f"select 1..{MAX_CONTEXT_FILES} files explicitly")
     if len(set(selections)) != len(selections):
@@ -94,7 +111,7 @@ def _load_texts(snapshot_dir: str, selections: list[str]) -> list[tuple[str, str
     texts: list[tuple[str, str]] = []
     try:
         for rel in selections:
-            text, _count = _text(_read_one(ffd, rel, uid, ASK_MAX_PROMPT_BYTES))
+            text, _count = _text(_read_one(ffd, rel, uid, cap))
             if _FENCE.search(text):
                 raise ContextError("file_fence_collision", "selected file contains a fence marker")
             texts.append((rel, text))
@@ -166,7 +183,7 @@ def _literal_preamble(nonce: str, selection: list[str]) -> str:
 
 def pack_proposal(snapshot_dir: str, selections: list[str], instruction: str, *,
                   consent_key: bytes, fmt: str = "json-v1", extra_note: str = "",
-                  edit_mode: str = "full"
+                  edit_mode: str = "full", file_ranges: dict[str, list[int]] | None = None
                   ) -> tuple[PackedContext, list[tuple[str, str]]]:
     if fmt not in FORMATS:
         raise ContextError("instruction_invalid", "replacement format must be json-v1, literal-v1, or native-schema-v1")
@@ -178,16 +195,25 @@ def pack_proposal(snapshot_dir: str, selections: list[str], instruction: str, *,
                            f"instruction must be 1..{MAX_QUESTION_BYTES} bytes of plain text")
     if extra_note:
         note = note + "\n" + extra_note
-    texts = _load_texts(snapshot_dir, selections)
+    ranges = file_ranges or {}
+    texts = _load_texts(
+        snapshot_dir, selections,
+        cap=MAX_RANGE_FILE_BYTES if ranges else ASK_MAX_PROMPT_BYTES)
     nonce = proposal_nonce(consent_key, texts, note)
     blocks: list[str] = []
     data_bytes = 0
     for rel, text in texts:
         if nonce in text:
             raise ContextError("file_fence_collision", "selected file contains the fence tag")
-        body = text if text.endswith("\n") else text + "\n"
-        data_bytes += len(text.encode())
-        blocks.append(f"<<<GBBB-FILE {nonce} path={rel}>>>\n{body}<<<END {nonce}>>>\n")
+        shown = text
+        header = ""
+        if rel in ranges:
+            start, end = ranges[rel]
+            shown, total, lo, hi = excerpt_lines(text, start, end)
+            header = f"RANGE path={rel} lines {lo}-{hi} of {total}\n"
+        body = shown if shown.endswith("\n") or shown == "" else shown + "\n"
+        data_bytes += len(shown.encode())
+        blocks.append(f"{header}<<<GBBB-FILE {nonce} path={rel}>>>\n{body}<<<END {nonce}>>>\n")
     names = [rel for rel, _text in texts]
     if fmt == "json-v1" and edit_mode == "hunk":
         preamble = HUNK_PREAMBLE
@@ -224,7 +250,8 @@ def _context_note(source: str, paths: list[str]) -> str:
 
 def stage_proposal(source: str, files: list[str], instruction: str, key: bytes, fmt: str = "json-v1",
                    create: list[str] | None = None, extra_note: str = "",
-                   context: list[str] | None = None, edit_mode: str = "full"):
+                   context: list[str] | None = None, edit_mode: str = "full",
+                   file_ranges: dict[str, list[int]] | None = None):
     """Read the selection through the snapshot pipe and pack a proposal prompt.
 
     ``create`` paths are not on disk. They are packed as empty files. The source
@@ -288,7 +315,8 @@ def stage_proposal(source: str, files: list[str], instruction: str, key: bytes, 
         if context_note:
             extra = (extra + "\n" if extra else "") + context_note
         packed, texts = pack_proposal(snapshot_dir, list(files) + created, instruction,
-                                      consent_key=key, fmt=fmt, extra_note=extra, edit_mode=edit_mode)
+                                      consent_key=key, fmt=fmt, extra_note=extra, edit_mode=edit_mode,
+                                      file_ranges=file_ranges)
         return packed, texts, skipped
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -868,7 +896,7 @@ def parse_edits(text: str, selection: list[str], bases: dict[str, str], *,
                 for line in lines:
                     if line and line not in touched and len(touched) < 32:
                         touched.append(line)
-        if len(text_now.encode()) > ASK_MAX_PROMPT_BYTES:
+        if len(text_now.encode()) > MAX_RANGE_FILE_BYTES:
             raise ProposalError("proposal_oversize", "proposed content exceeds the file budget")
         found[path] = text_now
     absent = sorted(allowed - set(found))

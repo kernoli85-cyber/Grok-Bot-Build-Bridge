@@ -720,6 +720,8 @@ def test_selftest_command_is_model_free(capsys):
     assert "syntax_blocks_apply: passed" in out
     assert "instruction_crlf_multiline: passed" in out and "instruction_control_rejected: passed" in out
     assert "line_scope_unpinned: passed" in out and "line_scope_pinned: passed" in out
+    assert "file_range_excerpt: passed" in out and "file_range_fits_budget: passed" in out
+    assert "file_range_keeps_rest: passed" in out
     assert "repin_keeps_session: passed" in out and out.strip().endswith("selftest: passed")
 
 
@@ -1135,6 +1137,32 @@ def test_task_apply_preview_exposes_syntax_errors_before_write(monkeypatch, tmp_
     })
     assert allowed_code == 0 and allowed.get("apply_token") and allowed.get("syntax_errors")
     assert app.read_text() == base
+
+
+def test_file_ranges_require_hunk_and_valid_spans(monkeypatch, tmp_path, capsys):
+    _env(monkeypatch, tmp_path)
+    src = _tree(tmp_path)
+    dummy, _calls = _dummy(tmp_path)
+    opened = {
+        "schema": "gbbb.invoke/v1", "op": "task-open", "executable": str(dummy), "model": dict(MODEL),
+        "source": str(src), "files": ["calc.py"], "goal": "Fix add.", "turns_max": 2,
+    }
+    code, dry = _run(opened, capsys)
+    code, task = _run(dict(opened, execute=True, allow_model_call=True, confirm_send=dry["consent_token"]), capsys)
+    base = {"schema": "gbbb.invoke/v1", "op": "task-propose", "task_id": task["task_id"],
+            "instruction": "Change the return.", "edit_mode": "hunk"}
+    for bad in (
+        dict(base, file_ranges=["calc.py", 1, 2]),
+        dict(base, file_ranges={"calc.py": [2, 1]}),
+        dict(base, file_ranges={"calc.py": [1]}),
+        dict(base, file_ranges={"missing.py": [1, 2]}),
+        dict(base, file_ranges={"calc.py": [True, 2]}),
+        dict(base, edit_mode="full", file_ranges={"calc.py": [1, 2]}),
+    ):
+        code, err = _run(bad, capsys)
+        assert code != 0 and err["error"]["code"] == "field_invalid", err
+    code, ok = _run(dict(base, file_ranges={"calc.py": [1, 2]}), capsys)
+    assert code == 0 and ok.get("consent_token"), ok
 
 
 def test_instruction_normalizes_crlf_and_rejects_controls():

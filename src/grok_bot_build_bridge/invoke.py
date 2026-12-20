@@ -49,7 +49,7 @@ _TASK_RECOVER = frozenset({"schema", "op", "task_id", "execute", "confirm_send"}
 _TASK_CONTINUE = _COMMON | {"task_id", "follow_up", "show_report", "timeout_sec"}
 _TASK_PROPOSE = (_COMMON - {"show_answer"}) | {
     "task_id", "instruction", "files", "show_proposal", "return_replacement", "save_proposal",
-    "replacement_format", "timeout_sec", "create", "delete", "edit_mode",
+    "replacement_format", "timeout_sec", "create", "delete", "edit_mode", "file_ranges",
 }
 _TASK_APPLY = frozenset({
     "schema", "op", "task_id", "show_diff", "confirm_apply", "syntax_check", "allow_syntax_errors",
@@ -75,7 +75,7 @@ def _context_fail(exc: Any) -> InvokeError:
     extra = {key: value for key, value in (getattr(exc, "info", None) or {}).items() if isinstance(value, int)}
     if getattr(exc, "code", "") == "context_too_large":
         extra["hint"] = ("The packed prompt is over the budget. Split the selection, "
-                         "or use edit_mode hunk with fewer context files.")
+                         "or use edit_mode hunk with file_ranges and fewer context files.")
     return InvokeError(exc.code, exc.message, **extra)
 
 
