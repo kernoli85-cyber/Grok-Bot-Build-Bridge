@@ -892,7 +892,7 @@ def _complete_propose(doc: dict, text: str, session: str | None, res: dict, stat
         try:
             if edit_mode == "hunk":
                 proposed = parse_edits(text, model_files, bases, repairs=repairs, missing=missing,
-                                       touched=touched)
+                                       touched=touched, file_ranges=state.get("file_ranges") or {})
             else:
                 proposed = parse_proposal(
                     text, model_files, fmt=fmt, nonce="", repairs=repairs, missing=missing,
@@ -1121,7 +1121,7 @@ def task_propose(obj: dict) -> tuple[dict, int]:
         "op": "task-propose", "status": "running", "since": time.time(),
         "save": save, "show": show, "ret": ret, "files": files, "create": create,
         "delete": delete, "format": fmt, "edit_mode": edit_mode, "instruction": instruction,
-        "bases": bases,
+        "bases": bases, "file_ranges": ranges,
     }
     if not model_files:
         return _complete_propose(doc, "", None, {"status": "succeeded"}, state, model_call=False)
@@ -1969,6 +1969,14 @@ def run_selftest() -> dict[str, Any]:
              and "pad 0010 changed" in ranged["big.py"]
              and ranged["big.py"].endswith("pad 0400 " + ("x" * 40) + "\n")
              and ranged["big.py"].count("\n") == 400)
+        repeated = "".join(f"block {n} {{\n}};\n" for n in range(1, 10))
+        scoped = apply_hunks(json.dumps({
+            "schema": "gbbb.file_edits/v1",
+            "files": [{"path": "app.js", "edits": [{"search": "};", "replace": "}; // end"}]}],
+        }), ["app.js"], {"app.js": repeated}, file_ranges={"app.js": [18, 18]})
+        mark("file_range_scopes_search", scoped["app.js"].count("};") == 9
+             and scoped["app.js"].endswith("}; // end\n")
+             and scoped["app.js"].splitlines()[1] == "};")
         from .proposal import stage_proposal
         big_path = os.path.join(source, "big.py")
         with open(big_path, "w", encoding="utf-8") as handle:

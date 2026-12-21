@@ -722,6 +722,7 @@ def test_selftest_command_is_model_free(capsys):
     assert "line_scope_unpinned: passed" in out and "line_scope_pinned: passed" in out
     assert "file_range_excerpt: passed" in out and "file_range_fits_budget: passed" in out
     assert "file_range_keeps_rest: passed" in out
+    assert "file_range_scopes_search: passed" in out
     assert "js_property_not_definition: passed" in out and "js_local_not_cross_file: passed" in out
     assert "js_toplevel_still_warned: passed" in out
     assert "repin_keeps_session: passed" in out and out.strip().endswith("selftest: passed")

@@ -59,6 +59,8 @@ HUNK_PREAMBLE = (
     "files is an array of objects with path and edits. Do not return the whole file.\n"
     'A search edit is {"search":"text copied from the file","replace":"new text"}.\n'
     "search must occur exactly once in that file. A second match is rejected.\n"
+    "When a RANGE window is quoted, search is matched in that window first. "
+    "One match in the window is enough even if the same text appears elsewhere.\n"
     'A line edit is {"start_line":1,"end_line":1,"replace":"new line\\n"}. Lines are 1-based and inclusive.\n'
     "Change only the lines the instruction asks for. Leave every other line out of the edits.\n"
     "A RANGE line means only those original lines are quoted. Copy search text from the quote. "
@@ -751,11 +753,16 @@ def _first_diff_column(left: str, right: str) -> int | None:
     return None
 
 
-def _edit_error(code: str, path: str, index: int, count: int, text: str, search: str) -> None:
+def _edit_error(code: str, path: str, index: int, count: int, text: str, search: str,
+                *, where: str = "") -> None:
     query = search if isinstance(search, str) else ""
     nearest = _nearest_line(text, query)
     message = f"{path} edit {index}: search matched {count} times"
+    if where:
+        message += f" in {where}"
     extra: dict[str, Any] = {"path": path, "edit_index": index, "match_count": count}
+    if where:
+        extra["match_scope"] = where
     if nearest:
         search_indent = _leading_spaces(query)
         nearest_indent = _leading_spaces(nearest)
@@ -792,14 +799,75 @@ def _indent_block(replace: str, indent: str) -> str:
     return "\n".join(fixed)
 
 
-def _preserve_indent(text: str, search: str, replace: str) -> tuple[int, int, str]:
+def _line_span(text: str, start: int, end: int) -> tuple[int, int]:
+    """Character span of inclusive 1-based lines, clamped to the current file."""
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return 0, 0
+    lo = min(max(start, 1), len(lines))
+    hi = min(max(end, lo), len(lines))
+    begin = sum(len(line) for line in lines[: lo - 1])
+    return begin, begin + sum(len(line) for line in lines[lo - 1:hi])
+
+
+def _normalize_ranges(value: Any) -> list[tuple[int, int]]:
+    if (isinstance(value, list) and len(value) == 2
+            and all(isinstance(item, int) and not isinstance(item, bool) for item in value)):
+        return [(value[0], value[1])]
+    if isinstance(value, list):
+        out = []
+        for item in value:
+            out.extend(_normalize_ranges(item))
+        return out
+    return []
+
+
+def _range_hits(text: str, search: str, ranges: list[tuple[int, int]]) -> list[int]:
+    hits: list[int] = []
+    seen: set[int] = set()
+    for start, end in ranges:
+        begin, stop = _line_span(text, start, end)
+        window = text[begin:stop]
+        pos = 0
+        while True:
+            found = window.find(search, pos)
+            if found < 0:
+                break
+            absolute = begin + found
+            if absolute not in seen:
+                seen.add(absolute)
+                hits.append(absolute)
+            pos = found + max(len(search), 1)
+    return hits
+
+
+def _shift_ranges(ranges: list[tuple[int, int]], edit_line: int, delta: int,
+                  total: int) -> list[tuple[int, int]]:
+    shifted = []
+    for start, end in ranges:
+        if delta and edit_line < start:
+            start += delta
+            end += delta
+        elif delta and edit_line <= end:
+            end += delta
+        start = max(1, start)
+        end = max(start, end)
+        if total:
+            start = min(start, total)
+            end = min(max(end, start), total)
+        shifted.append((start, end))
+    return shifted
+
+
+def _preserve_indent(text: str, search: str, replace: str, idx: int | None = None) -> tuple[int, int, str]:
     """Return the span to replace and the indented replacement.
 
     When only spaces or tabs sit before the match, that prefix is applied to
     every line of the replacement and the prefix itself is part of the span,
     so an insert does not drop the anchor line's indent.
     """
-    idx = text.find(search)
+    if idx is None:
+        idx = text.find(search)
     end = idx + len(search) if idx >= 0 else 0
     if idx < 0:
         return idx, end, replace
@@ -816,7 +884,9 @@ def _preserve_indent(text: str, search: str, replace: str) -> tuple[int, int, st
     return idx, end, replace
 
 
-def _apply_edit(text: str, edit: dict, *, path: str, index: int) -> tuple[str, list[str]]:
+def _apply_edit(text: str, edit: dict, *, path: str, index: int,
+                line_ranges: list[tuple[int, int]] | None = None
+                ) -> tuple[str, list[str], list[tuple[int, int]] | None]:
     if not isinstance(edit, dict):
         raise ProposalError("proposal_wrong_schema", "an edit must be an object")
     has_search = "search" in edit
@@ -826,19 +896,34 @@ def _apply_edit(text: str, edit: dict, *, path: str, index: int) -> tuple[str, l
     replace = edit.get("replace")
     if not isinstance(replace, str) or _BAD.search(replace) or "\r" in replace:
         raise ProposalError("proposal_not_utf8", "replace text is not plain UTF-8 text")
+    ranges = list(line_ranges) if line_ranges else None
     if has_search:
         search = edit.get("search")
         if not isinstance(search, str) or search == "":
             _edit_error("edit_not_found", path, index, 0, text, "")
         if _BAD.search(search) or "\r" in search:
             raise ProposalError("proposal_not_utf8", "search text is not plain UTF-8 text")
-        count = text.count(search)
-        if count != 1:
-            _edit_error("edit_not_found" if count == 0 else "edit_ambiguous", path, index, count, text, search)
-        start, end, replace = _preserve_indent(text, search, replace)
+        match_at = None
+        if ranges:
+            hits = _range_hits(text, search, ranges)
+            if len(hits) > 1:
+                label = ", ".join(f"lines {start}-{end}" for start, end in ranges)
+                _edit_error("edit_ambiguous", path, index, len(hits), text, search, where=label)
+            if len(hits) == 1:
+                match_at = hits[0]
+        if match_at is None:
+            count = text.count(search)
+            if count != 1:
+                _edit_error("edit_not_found" if count == 0 else "edit_ambiguous", path, index, count, text, search)
+        start, end, replace = _preserve_indent(text, search, replace, match_at)
         touched = [line.strip()[:80] for line in search.splitlines() if line.strip()]
         touched.extend(line.strip()[:80] for line in replace.splitlines() if line.strip())
-        return text[:start] + replace + text[end:], touched
+        updated = text[:start] + replace + text[end:]
+        if ranges:
+            edit_line = text.count("\n", 0, start) + 1
+            delta = len(updated.splitlines(keepends=True)) - len(text.splitlines(keepends=True))
+            ranges = _shift_ranges(ranges, edit_line, delta, len(updated.splitlines(keepends=True)))
+        return updated, touched, ranges
     start, end = edit.get("start_line"), edit.get("end_line")
     if isinstance(start, bool) or isinstance(end, bool) or not isinstance(start, int) or not isinstance(end, int):
         raise ProposalError("proposal_wrong_schema", "line numbers must be integers")
@@ -849,17 +934,24 @@ def _apply_edit(text: str, edit: dict, *, path: str, index: int) -> tuple[str, l
         replace += "\n"
     touched = [line.strip()[:80] for line in lines[start - 1:end] if line.strip()]
     touched.extend(line.strip()[:80] for line in replace.splitlines() if line.strip())
-    return "".join(lines[: start - 1] + [replace] + lines[end:]), touched
+    updated = "".join(lines[: start - 1] + [replace] + lines[end:])
+    if ranges:
+        delta = len(updated.splitlines(keepends=True)) - len(lines)
+        ranges = _shift_ranges(ranges, start, delta, len(updated.splitlines(keepends=True)))
+    return updated, touched, ranges
 
 
 def parse_edits(text: str, selection: list[str], bases: dict[str, str], *,
                 repairs: list[str] | None = None, missing: list[str] | None = None,
-                touched: list[str] | None = None) -> dict[str, str]:
+                touched: list[str] | None = None,
+                file_ranges: dict[str, Any] | None = None) -> dict[str, str]:
     """Turn search/replace or line-range hunks into full file text.
 
     Each search is checked against the file after earlier edits in that file
-    and must match exactly once. A missing requested path is recorded in
-    ``missing`` when that list is provided; an empty edit set is still rejected.
+    and must match exactly once. When ``file_ranges`` names a line window for
+    that file, the search is tried in that window first. A missing requested
+    path is recorded in ``missing`` when that list is provided; an empty edit
+    set is still rejected.
     """
     notes = repairs if repairs is not None else []
     obj = _decode_model_json(text, notes)
@@ -888,10 +980,12 @@ def parse_edits(text: str, selection: list[str], bases: dict[str, str], *,
         if not isinstance(edits, list) or not edits:
             raise ProposalError("proposal_empty", "a file has no edits")
         text_now = bases.get(path, "")
+        ranges = _normalize_ranges((file_ranges or {}).get(path)) or None
         for number, edit in enumerate(edits, start=1):
             if isinstance(edit, dict):
                 edit = _rewrite_keys(edit, frozenset({"search", "replace", "start_line", "end_line"}), notes)
-            text_now, lines = _apply_edit(text_now, edit, path=path, index=number)
+            text_now, lines, ranges = _apply_edit(
+                text_now, edit, path=path, index=number, line_ranges=ranges)
             if touched is not None:
                 for line in lines:
                     if line and line not in touched and len(touched) < 32:

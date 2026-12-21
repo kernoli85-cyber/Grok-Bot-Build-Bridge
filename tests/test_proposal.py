@@ -231,6 +231,72 @@ def test_file_range_packs_excerpt_and_keeps_full_text(tmp_path):
     assert edited["big.py"].endswith("pad 0400 " + ("x" * 40) + "\n")
 
 
+def _hunk(path, search, replace, extra=None):
+    edits = [{"search": search, "replace": replace}]
+    if extra:
+        edits.extend(extra)
+    return json.dumps({
+        "schema": "gbbb.file_edits/v1",
+        "files": [{"path": path, "edits": edits}],
+    })
+
+
+def test_file_range_scopes_repeated_search_and_falls_back():
+    from grok_bot_build_bridge.proposal import parse_edits
+    body = (
+        "function a() {\n"
+        "  return 1;\n"
+        "};\n"
+        "function b() {\n"
+        "  return 2;\n"
+        "};\n"
+        "function c() {\n"
+        "  return 3;\n"
+        "};\n"
+    )
+    scoped = parse_edits(
+        _hunk("app.js", "};", "}; // end"),
+        ["app.js"], {"app.js": body}, file_ranges={"app.js": [9, 9]})
+    lines = scoped["app.js"].splitlines()
+    assert lines[2] == "};" and lines[5] == "};" and lines[8] == "}; // end"
+    twice = (
+        "keep\n"
+        "};\n"
+        "mid\n"
+        "};\n"
+        "tail\n"
+    )
+    with pytest.raises(ProposalError) as inside:
+        parse_edits(_hunk("app.js", "};", "x"), ["app.js"], {"app.js": twice},
+                    file_ranges={"app.js": [2, 4]})
+    assert inside.value.code == "edit_ambiguous"
+    assert inside.value.extra["match_count"] == 2
+    assert "lines 2-4" in inside.value.message
+    unique_elsewhere = "alpha\nunique-token\nbeta\n};\n"
+    fallen = parse_edits(
+        _hunk("app.js", "unique-token", "changed"),
+        ["app.js"], {"app.js": unique_elsewhere}, file_ranges={"app.js": [4, 4]})
+    assert fallen["app.js"] == "alpha\nchanged\nbeta\n};\n"
+    with pytest.raises(ProposalError) as repeated:
+        parse_edits(_hunk("app.js", "};", "x"), ["app.js"], {"app.js": body},
+                    file_ranges={"app.js": [1, 1]})
+    assert repeated.value.code == "edit_ambiguous"
+    assert repeated.value.extra["match_count"] == 3
+    with pytest.raises(ProposalError) as whole:
+        parse_edits(_hunk("app.js", "};", "x"), ["app.js"], {"app.js": body})
+    assert whole.value.code == "edit_ambiguous"
+    unique = parse_edits(
+        _hunk("app.js", "return 3;", "return 4;"),
+        ["app.js"], {"app.js": body})
+    assert "return 4;" in unique["app.js"] and unique["app.js"].count("};") == 3
+    shifted = parse_edits(
+        _hunk("app.js", "};", "};\nextra();", extra=[{"search": "};", "replace": "}; // last"}]),
+        ["app.js"], {"app.js": body}, file_ranges={"app.js": [9, 9]})
+    shifted_lines = shifted["app.js"].splitlines()
+    assert shifted_lines[2] == "};" and shifted_lines[5] == "};"
+    assert shifted_lines[-2] == "}; // last" and shifted_lines[-1] == "extra();"
+
+
 def test_diagnostic_categories_do_not_include_text():
     prose = "def add(a, b):\n    return a + b\n"
     diag = model_text_diagnostic(prose, extraction_key="text", stdout_truncated=False)
