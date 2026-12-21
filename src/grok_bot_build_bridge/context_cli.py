@@ -38,7 +38,8 @@ def _err(code: str, msg: str, **extra) -> int:
     return _out({"error": {"code": code, "message": msg, **extra}}, 2)
 
 
-def _stage_and_pack(source: str, files: list[str], question: str, key: bytes):
+def _stage_and_pack(source: str, files: list[str], question: str, key: bytes,
+                    *, preamble: str | None = None, question_label: str = "QUESTION"):
     from . import snapshot_posix as S
     staging = tempfile.mkdtemp(prefix="gbbb-ctx-stage-")
     removed = False
@@ -69,7 +70,8 @@ def _stage_and_pack(source: str, files: list[str], question: str, key: bytes):
             os.close(r)
         if errs:
             raise errs[0]
-        return pack_context(res.snapshot_dir, list(files), question, consent_key=key), rep
+        return pack_context(res.snapshot_dir, list(files), question, consent_key=key,
+                            preamble=preamble, question_label=question_label), rep
     finally:
         shutil.rmtree(staging, ignore_errors=True)  # fd-based on Linux; own fresh dir only
         removed = not os.path.lexists(staging)

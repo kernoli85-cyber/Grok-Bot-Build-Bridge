@@ -53,8 +53,8 @@ def test_pipeline_real_pipe_pack_confirm_plan(tmp_path):
     with pytest.raises(C.ContextError):
         C.confirm_send(pk, "0" * 64)
     prompt = C.confirm_send(pk, pk.fingerprint)
-    plan = P.build_wsl_grok_ask_plan(task_id="t1", distro="Ubuntu", user="okern",
-                                     grok_path="/home/okern/.local/bin/grok", cwd="/tmp/gbbb-ask-Abcdefgh1234",
+    plan = P.build_wsl_grok_ask_plan(task_id="t1", distro="Ubuntu", user="gbbbdemo",
+                                     grok_path="/home/gbbbdemo/.local/bin/grok", cwd="/tmp/gbbb-ask-Abcdefgh1234",
                                      prompt=prompt, timeout_sec=900, model=_lm())
     a = plan.argv
     assert a[a.index("--single") + 1] == prompt
@@ -87,7 +87,7 @@ def test_bad_file_content_refused(tmp_path, content, code):
 
 
 def test_over_budget_fails_with_size_not_truncation(tmp_path):
-    snap = _snapshot(tmp_path, {"a.txt": b"y" * 5000, "b.txt": b"z" * 5000})
+    snap = _snapshot(tmp_path, {"a.txt": b"y" * 9000, "b.txt": b"z" * 9000})
     C.pack_context(snap, ["a.txt"], "q?")
     with pytest.raises(C.ContextError) as e:
         C.pack_context(snap, ["a.txt", "b.txt"], "q?")
@@ -138,12 +138,22 @@ def test_snapshot_state_gates(tmp_path):
     assert e.value.code == "snapshot_unavailable"
 
 
-@pytest.mark.parametrize("q", ["", "x" * 2000, "a\x00b", "<<<END z>>>"])
+@pytest.mark.parametrize("q", ["", "x" * 5000, "a\x00b", "<<<END z>>>"])
 def test_question_validation(tmp_path, q):
     snap = _snapshot(tmp_path, {"a.txt": b"ok"})
     with pytest.raises(C.ContextError) as e:
         C.pack_context(snap, ["a.txt"], q)
     assert e.value.code == "question_invalid"
+
+
+def test_question_normalizes_crlf(tmp_path):
+    snap = _snapshot(tmp_path, {"a.txt": b"ok"})
+    packed = C.pack_context(snap, ["a.txt"], "first line\r\nsecond line")
+    assert packed.prompt.endswith("QUESTION: first line\nsecond line")
+    with pytest.raises(C.ContextError) as e:
+        C.pack_context(snap, ["a.txt"], "bad\x00question")
+    assert e.value.code == "question_invalid"
+    assert e.value.message == "question must not contain control characters"
 
 
 def test_no_fd_leak(tmp_path):

@@ -98,13 +98,21 @@ def make_private_cwd() -> str:
 
 
 def build_local_plan(*, grok_path: str, cwd: str, prompt: str, model, max_turns: int,
-                     timeout_sec: float) -> LocalPlan:
-    if not _ASK_DIR.match(cwd):
-        raise RunnerError("cwd_invalid", "cwd must be a fresh /tmp/gbbb-ask-<hex16> dir")
+                     timeout_sec: float, native_structured: tuple[str, str] | None = None,
+                     resume_session: str | None = None, project_cwd: bool = False) -> LocalPlan:
+    from ..state.paths import is_task_cwd
+    from .plan import _project_cwd_ok
+    if project_cwd:
+        if not _project_cwd_ok(cwd):
+            raise RunnerError("cwd_invalid", "project cwd must be an absolute directory owned by this user")
+    elif not (_ASK_DIR.match(cwd) or is_task_cwd(cwd)):
+        raise RunnerError("cwd_invalid", "cwd must be a fresh /tmp/gbbb-ask-<hex16> dir or this user's task directory")
     try:
         wsl = build_wsl_grok_ask_plan(task_id="local", distro="Ubuntu", user="localuser",
                                       grok_path=grok_path, cwd=cwd, prompt=prompt,
-                                      max_turns=max_turns, timeout_sec=timeout_sec, model=model)
+                                      max_turns=max_turns, timeout_sec=timeout_sec, model=model,
+                                      native_structured=native_structured, resume_session=resume_session,
+                                      project_cwd=project_cwd)
     except PlanError as exc:
         raise RunnerError(exc.code, exc.message) from None
     guest = tuple(wsl.argv[wsl.argv.index("--exec") + 1:])
@@ -122,7 +130,7 @@ def _minimal_env() -> dict[str, str]:
     return env
 
 
-def _reader(stream, cap: int, sink: list, flag: list, done: threading.Event) -> None:
+def _reader(stream, cap: int, sink: list, flag: list, done: threading.Event, spool=None) -> None:
     total = 0
     try:
         while True:
@@ -130,11 +138,16 @@ def _reader(stream, cap: int, sink: list, flag: list, done: threading.Event) -> 
             if not chunk:
                 break
             if total + len(chunk) > cap:
-                sink.append(chunk[: cap - total])
+                chunk = chunk[: cap - total]
+                sink.append(chunk)
                 flag.append(True)
+                if spool is not None:
+                    os.write(spool, chunk)
                 done.set()
                 break
             sink.append(chunk)
+            if spool is not None:
+                os.write(spool, chunk)
             total += len(chunk)
     finally:
         stream.close()
@@ -165,24 +178,110 @@ def _kill_group(pgid: int) -> str:
         return "unproven"
 
 
-def run_local(plan: LocalPlan, *, show_answer: bool = False) -> dict:
-    """Run once. Never retries. Returns a redacted status dict (no prompt/paths/session)."""
+def _open_capture(path: str) -> int:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    return fd
+
+
+def _read_capped(path: str, cap: int) -> tuple[bytes, bool]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return b"", False
+    chunks: list[bytes] = []
+    total = 0
+    cut = False
+    try:
+        while total <= cap:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            if total + len(chunk) > cap:
+                chunks.append(chunk[: cap - total])
+                cut = True
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks), cut
+
+
+def _file_bigger(path: str, cap: int) -> bool:
+    try:
+        return os.stat(path).st_size > cap
+    except OSError:
+        return False
+
+
+def run_local(plan: LocalPlan, *, show_answer: bool = False, capture_text: bool = False,
+              structured_channel: bool = False, capture_session: bool = False,
+              keep_cwd: bool = False, spool_path: str | None = None,
+              on_spawn=None) -> dict:
+    """Run once. Never retries. Returns a redacted status dict (no prompt/paths/session).
+
+    When ``spool_path`` is set, the child's stdout and stderr are that file and a
+    sibling ``.err`` file. The kernel writes them, so a killed parent does not
+    drop the result. ``on_spawn`` receives the child pid before the wait.
+    """
     require_posix_nonroot()
-    p = subprocess.Popen(list(plan.argv), cwd=plan.cwd, env=_minimal_env(), stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-                         close_fds=True, shell=False)
+    stdout_fd = None
+    stderr_fd = None
+    err_path = None
+    direct = bool(spool_path)
+    try:
+        if direct:
+            stdout_fd = _open_capture(spool_path)
+            err_path = spool_path + ".err"
+            stderr_fd = _open_capture(err_path)
+            stdout_arg: int | None = stdout_fd
+            stderr_arg: int | None = stderr_fd
+        else:
+            stdout_arg = subprocess.PIPE
+            stderr_arg = subprocess.PIPE
+        p = subprocess.Popen(list(plan.argv), cwd=plan.cwd, env=_minimal_env(), stdin=subprocess.DEVNULL,
+                             stdout=stdout_arg, stderr=stderr_arg, start_new_session=True,
+                             close_fds=True, shell=False)
+    finally:
+        if stdout_fd is not None:
+            os.close(stdout_fd)
+        if stderr_fd is not None:
+            os.close(stderr_fd)
+    if on_spawn is not None:
+        try:
+            on_spawn(p.pid)
+        except Exception:
+            _kill_group(p.pid)
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            raise
     out: list[bytes] = []
     err: list[bytes] = []
     o_cut: list[bool] = []
     e_cut: list[bool] = []
     cap_hit = threading.Event()
-    ts = [threading.Thread(target=_reader, args=(p.stdout, MAX_RESULT_BYTES, out, o_cut, cap_hit), daemon=True),
-          threading.Thread(target=_reader, args=(p.stderr, STDERR_CAP, err, e_cut, threading.Event()), daemon=True)]
-    for t in ts:
-        t.start()
+    ts: list[threading.Thread] = []
+    if not direct:
+        ts = [threading.Thread(target=_reader, args=(p.stdout, MAX_RESULT_BYTES, out, o_cut, cap_hit), daemon=True),
+              threading.Thread(target=_reader, args=(p.stderr, STDERR_CAP, err, e_cut, threading.Event()), daemon=True)]
+        for t in ts:
+            t.start()
     deadline = time.monotonic() + plan.host_deadline_sec
     timed_out = False
+    truncated = False
     while p.poll() is None:
+        if direct and spool_path and _file_bigger(spool_path, MAX_RESULT_BYTES):
+            truncated = True
+            break
         if cap_hit.is_set():
             break
         if time.monotonic() >= deadline:
@@ -196,16 +295,37 @@ def run_local(plan: LocalPlan, *, show_answer: bool = False) -> dict:
         cleanup = "unproven"
     for t in ts:
         t.join(timeout=2)
-    if any(t.is_alive() for t in ts):
+    if ts and any(t.is_alive() for t in ts):
         cleanup = "unproven"  # a descendant outside the group still holds our pipes (daemon reader left)
     rc = p.returncode
-    truncated = bool(o_cut)
-    stdout = b"".join(out)
-    summary = parse_grok_json_result(stdout, truncated=truncated, expected_models=plan.expected_models)
+    if direct and spool_path:
+        stdout, cut = _read_capped(spool_path, MAX_RESULT_BYTES)
+        truncated = truncated or cut
+        err_bytes, err_cut = _read_capped(err_path or "", STDERR_CAP)
+        e_cut = [True] if err_cut else []
+        if err_path:
+            try:
+                os.unlink(err_path)
+            except OSError:
+                pass
+        try:
+            os.chmod(spool_path, 0o600)
+        except OSError:
+            pass
+    else:
+        truncated = bool(o_cut)
+        stdout = b"".join(out)
+        err_bytes = b"".join(err)
+    session_gone = b"folder no longer exists" in err_bytes.lower()
+    summary = parse_grok_json_result(
+        stdout, truncated=truncated, expected_models=plan.expected_models,
+        allow_structured_without_text=structured_channel)
     if timed_out or rc in (124, 137):
         status, code = "needs_review", "timeout"
     elif truncated:
         status, code = "needs_review", "output_truncated"
+    elif rc != 0 and session_gone:
+        status, code = "failed", "session_cwd_missing"
     elif rc != 0:
         status, code = "failed", "process_exit_nonzero"
     else:
@@ -215,7 +335,7 @@ def run_local(plan: LocalPlan, *, show_answer: bool = False) -> dict:
         status, code = "needs_review", "cleanup_unproven"
     if status == "succeeded" and cleanup != "group_empty":
         status, code = "needs_review", "cleanup_unproven"
-    cwd_state = _cleanup_cwd(plan.cwd)
+    cwd_state = "kept" if keep_cwd else _cleanup_cwd(plan.cwd)
     res = {"status": status, "error_code": code, "exit_code": rc, "retry": False,
            "stdout_truncated": truncated, "stderr_truncated": bool(e_cut),
            "process_cleanup": cleanup, "cwd_cleanup": cwd_state,
@@ -223,10 +343,28 @@ def run_local(plan: LocalPlan, *, show_answer: bool = False) -> dict:
            "usage": summary.usage, "model_identity": summary.model_identity,
            "cost_status": summary.cost_status,
            "total_cost_usd": summary.total_cost_usd if summary.cost_status == "reported" else None}
+    if summary.model_identity == "mismatch":
+        from .grok_result import usage_key_names
+        names = usage_key_names(stdout)
+        if names:
+            res["reported_usage_keys"] = names
     if show_answer:
         text, cut = extract_answer_text(stdout, truncated=truncated)
         res["answer"] = text
         res["answer_cut"] = cut
+    if capture_text and summary.parse_status == "ok":
+        from .grok_result import result_text_meta, structured_output_status
+        meta = result_text_meta(stdout)
+        res["captured_meta"] = {k: meta[k] for k in
+                                ("key", "alternate_present", "alternate_bytes", "fields_equal")}
+        if meta["text"] is not None:
+            res["captured_text"] = meta["text"]
+        structured = structured_output_status(stdout)
+        res["structured_state"] = structured["state"]
+        if structured["state"] == "value":
+            res["structured_value"] = structured["value"]
+    if capture_session and summary.session_id:
+        res["captured_session"] = summary.session_id
     return res
 
 

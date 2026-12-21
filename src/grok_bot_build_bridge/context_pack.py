@@ -5,7 +5,7 @@ selected text is embedded in the --single prompt. It cannot "read the snapshot";
 the bytes packed here.
 
 Design limits (see docs/CONTEXT_ASK.md):
-- the snapshot may hold up to 2 MiB, but the prompt is capped at 8 KiB (ASK_MAX_PROMPT_BYTES).
+- the snapshot may hold up to 2 MiB, but the prompt is capped at 16 KiB (ASK_MAX_PROMPT_BYTES).
   An over-budget selection is refused with the needed size; nothing is truncated silently.
 - only a COMPLETE, private (0700, own uid) snapshot dir is accepted; files must be regular,
   single-link, own-uid, opened with O_NOFOLLOW below the files/ dir.
@@ -31,10 +31,17 @@ from .runner.plan import ASK_MAX_PROMPT_BYTES, PlanError, validate_ask_prompt
 from .snapshot_posix import DIR_FLAGS, FILES_DIR, MARK_COMPLETE, MARK_INCOMPLETE, SnapshotError
 
 MAX_CONTEXT_FILES = 8
-MAX_QUESTION_BYTES = 1024
+MAX_QUESTION_BYTES = 4096
 _PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,7}$")
 _BAD = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
 _FENCE = re.compile(r"<<<\s*(?:GBBB|END)", re.IGNORECASE)
+
+
+def normalize_plain_text(value: str) -> str:
+    """Turn CRLF and bare CR into LF. Other characters stay as they are."""
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
 _FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
 
 PREAMBLE = (
@@ -147,7 +154,8 @@ def _text(data: bytes) -> tuple[str, int]:
 
 
 def pack_context(snapshot_dir: str, selections: list[str], question: str,
-                 *, _nonce: str | None = None, consent_key: bytes | None = None) -> PackedContext:
+                 *, _nonce: str | None = None, consent_key: bytes | None = None,
+                 preamble: str | None = None, question_label: str = "QUESTION") -> PackedContext:
     """With consent_key the fence tag is derived (keyed) from the canonical content, so a
     later recomputation over unchanged inputs yields the identical prompt."""
     if not selections or len(selections) > MAX_CONTEXT_FILES:
@@ -157,8 +165,10 @@ def pack_context(snapshot_dir: str, selections: list[str], question: str,
     for s in selections:
         if not isinstance(s, str) or not _PATH_RE.match(s) or any(p in (".", "..") for p in s.split("/")):
             raise ContextError("selection_invalid", "selection must be a plain relative path [A-Za-z0-9._/-]")
-    q = (question or "").strip()
-    if not q or len(q.encode()) > MAX_QUESTION_BYTES or _BAD.search(q) or _FENCE.search(q):
+    q = normalize_plain_text(question or "").strip()
+    if q and _BAD.search(q):
+        raise ContextError("question_invalid", "question must not contain control characters")
+    if not q or len(q.encode()) > MAX_QUESTION_BYTES or _FENCE.search(q):
         raise ContextError("question_invalid", f"question must be 1..{MAX_QUESTION_BYTES} bytes of plain text")
     uid = os.getuid()
     sfd, ffd = _open_snapshot(snapshot_dir)
@@ -187,7 +197,9 @@ def pack_context(snapshot_dir: str, selections: list[str], question: str,
             raise ContextError("file_fence_collision", "selected file contains the fence tag")
         body = t if t.endswith("\n") else t + "\n"
         blocks.append(f"<<<GBBB-FILE {nonce} path={rel}>>>\n{body}<<<END {nonce}>>>\n")
-    prompt = PREAMBLE + "\n" + "".join(blocks) + "\nQUESTION: " + q + "\n"
+    head = PREAMBLE if preamble is None else preamble
+    label = question_label if question_label in {"QUESTION", "GOAL"} else "QUESTION"
+    prompt = head + "\n" + "".join(blocks) + f"\n{label}: " + q + "\n"
     size = len(prompt.encode())
     if size > ASK_MAX_PROMPT_BYTES:
         raise ContextError("context_too_large", "packed prompt exceeds the ask budget; select fewer/smaller files",

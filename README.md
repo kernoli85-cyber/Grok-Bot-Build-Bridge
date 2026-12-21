@@ -2,13 +2,13 @@
 
 Companion library/CLI scaffolding that connects **Grok Bot** (orchestration, webhooks, skills) with local **Grok Build** on Windows — **native PowerShell and/or WSL2**.
 
-This package does **not** silently install Grok Build or WSL, does **not** expose an arbitrary remote shell API, and does **not** execute `grok` from the demo CLI commands.
+This package does **not** silently install Grok Build or WSL, does **not** expose an arbitrary remote shell API, and does **not** execute `grok` from the demo CLI commands. Collaboration invoke was tested with grok 1.0.100. Download the wheel from the GitHub Release described in `docs/SETUP.md`. That download does not require a GitHub login.
 
 ## Compatibility (truthful)
 
 | Backend | Status | Notes |
 |--------|--------|-------|
-| WSL2 Ubuntu · non-root · grok 1.0.70 | Tested (prior workstream on reference host) | Discovery + webhook notify E2E |
+| WSL2 Ubuntu · non-root · grok 1.0.100 | Tested | Collaboration invoke |
 | Native PowerShell Grok Build | Not installed / not validated on reference host | Discovery returns `not_found` |
 | Dual (native + WSL) | Unit-tested routing only | Not runtime-validated |
 
@@ -19,6 +19,7 @@ Discovery matrix: `none` | `native_only` | `wsl_only` | `both`. Root-default WSL
 - Pure Python **discovery parsing** (fixtures; no host mutation)
 - **Per-job routing** with path validation and **no silent fallback**
 - CLI: `version`, `discover`, `onboard`, `onboard-view`, `prefs-show`/`prefs-save` (live read-only probes), `discover-demo`, `plan-demo` (no installers; demos do not exec `grok` jobs)
+- `invoke`: one JSON object on stdin for a text prompt, a bounded file selection, a review-only replacement proposal, or a multi-call task, run inside WSL. See `docs/INVOKE.md` and `docs/COLLAB.md`. A proposal does not edit files. Windows does not install the package. `docs/SETUP.md` is how to download the wheel and install it.
 - Legacy notify scripts under `legacy/notify/` (HTTPS webhook helper prototype)
 - Argv-only subprocess boundary (`safe_exec`) with timeouts; stopped WSL distros never auto-started
 - Deterministic unit tests with mocked subprocess (no network, no paid API)
